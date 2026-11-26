@@ -64,7 +64,7 @@ class RetrievalService:
                 if key in self.cache and self.cache[key].fingerprint==fingerprint: continue
                 clock={}
                 with timed('keyword_index_build',clock):
-                    corpus=[self.tokenize(r['clinical_name']+' '+r['additional_code']) for r in rows]
+                    corpus=[self.tokenize(r['clinical_name']) for r in rows]
                     postings,names,trie,result_names={},{},{},{}
                     for i,(row,tokens) in enumerate(zip(rows,corpus)):
                         for token in set(tokens): postings.setdefault(token,set()).add(i)
@@ -122,21 +122,19 @@ class RetrievalService:
         timings=timings if timings is not None else {}
         with timed_lock(self.lock,'keyword_lock_wait',timings): index=self.cache.get((kind,version))
         if index is None: return []
-        with timed('keyword_exact_matching',timings):
-            exact=self.exact_positions(text,index.code_trie)
-            names=set(index.names.get(normalize(text),()))
         with timed('keyword_postings',timings):
             tokens=self.tokenize(text)
-            matched=set(exact)|names
-            for token in set(tokens): matched.update(index.postings.get(token,()))
+            matched=set()
+            for token in set(tokens):
+                matched.update(index.postings.get(token,()))
             ids=sorted(matched)
         with timed('keyword_scoring',timings):
             values=index.bm25.get_batch_scores(tokens,ids) if index.bm25 is not None and ids else [0.]*len(ids)
             scores=dict(zip(ids,values))
         with timed('keyword_ranking',timings):
-            ids.sort(key=lambda i:(i not in exact,i not in names,-scores[i],index.rows[i]['id']))
-            return [{**index.rows[i],'keyword_score':float(scores[i]),'exact_code':i in exact,'exact_name':i in names}
-                    for i in ids[:limit] if scores[i]>0 or i in exact or i in names]
+            ids.sort(key=lambda i:(-scores[i],index.rows[i]['id']))
+            return [{**index.rows[i],'keyword_score':float(scores[i]),'exact_code':False,'exact_name':False}
+                    for i in ids[:limit] if scores[i]>0]
 
     def _path(self,path,text,kind,version):
         timings={}

@@ -10,7 +10,7 @@ from app.services.text import normalize
 @pytest.mark.parametrize('route', ['recommend', 'recommend-extracted'])
 @pytest.mark.parametrize('query,expected', [
     ('2型糖尿病。', ['E11.900x001']),
-    ('2型糖尿病；胆囊相关手术', ['E11.900x001', '00.0100x001']),
+    ('２型糖尿病；胆囊相关手术', ['E11.900x001', '00.0100x001']),
 ])
 def test_unified_recall_and_selection(settings, repo, query, expected, route, monkeypatch):
     disease = repo.exact('disease', 'E11.900x001', 'test')[0]
@@ -46,7 +46,7 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
                 if ref['coding_type'] == 'disease' or len(expected) > 1:
                     selections.append(BatchDecisionItem(
                         reference_id=ref['reference_id'], candidate_id=ids[0],
-                        input_text=ref['retrieval_query'], status='recommended',
+                        input_text='胆囊', status='recommended',
                         reason='选择候选', missing_information=[]))
             return selections
 
@@ -71,3 +71,6 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
         assert not any(call[:2] == ('search', '2型糖尿病') for call in calls)
     assert ('exact', normalize(query).rstrip('。'), 'disease') in calls
     assert [r['clinical']['code'] for r in response['results']] == expected
+    assert response['results'][0]['source_text'] == query.split('；')[0].rstrip('。')
+    if len(expected) > 1:
+        assert response['results'][1]['input_text'] == '胆囊相关手术'

@@ -38,7 +38,8 @@ def test_import_refreshes_only_changed_dataset(settings,repo,excel):
         w.save(excel)
         assert s.import_excel(excel,'test','incremental')['keyword_indexes']['built_datasets']==1
         assert s.retrieval.cache[('procedure','test')] is procedure
-        assert s.retrieval.keyword('B00.000','disease','test',1)[0]['exact_code']
+        assert not s.retrieval.keyword('B00.000','disease','test',5)
+        assert s.retrieval.exact_target('B00.000','disease','test')
     finally: s.close()
 
 def test_exact_code_trie_preserves_boundaries_and_combination_codes():

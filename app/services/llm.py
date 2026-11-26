@@ -67,9 +67,10 @@ class LLMService(ModelHTTP):
         payload_refs=[{'reference_id':r['reference_id'],'query':r['query'],'coding_type':r['coding_type'],
                        'retrieval_queries':r.get('retrieval_queries',[r['query']]),
                        'candidates':[{'candidate_id':c['id'], 'clinical_name':c['clinical_name']} for c in r['candidates']],
+                       **({'target_text':r['retrieval_query']} if 'retrieval_query' in r else {}),
                        **({'search_term':r['retrieval_query'],'source_text':r['source_span']}
                           if r.get('smart') else {})} for r in references]
-        system=SYSTEM
+        system=SYSTEM+'\n参考组若提供 target_text，请围绕该组目标选码。全文用于理解上下文。'
         if any(r.get('smart') for r in references):
             system += ('\n智能编码参考组有 search_term 和 source_text，每组最多选一条。search_term 仅供查找，'
                        '原文才是临床依据，source_text 可为空，不能拿标准化名称伪造原文。尽量返回实际原文片段；'

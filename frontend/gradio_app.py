@@ -83,14 +83,13 @@ def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
     rows,candidates=[],[]
     for r in data['results']:
         c,i,rec=r['clinical'] or {},r['insurance'],r['recommendation']
-        label=r.get('search_term') if mode=='llm_extract' else None
         original=r.get('source_text') or r.get('original_text')
         if not original:
             original='未定位原文，请人工核对' if mode=='llm_extract' and r.get('source_located') is False else r['input_text']
         rows.append([original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
         for candidate in r.get('candidates',[]):
             insurance=candidate.get('insurance',{})
-            candidates.append([label or r['input_text'],display_clinical_code(candidate.get('clinical_code'), candidate.get('code_field')),candidate.get('clinical_name'),
+            candidates.append([original,display_clinical_code(candidate.get('clinical_code'), candidate.get('code_field')),candidate.get('clinical_name'),
                                insurance.get('code'),insurance.get('name'),table_status(insurance.get('mapping_status'),'mapping')]+
                               [candidate.get(k) for k in ['keyword_score','vector_score','rrf_rank','reranker_score','final_rank']])
     timing_rows,analysis=timing_view(data,client_ms)

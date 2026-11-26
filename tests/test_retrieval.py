@@ -24,7 +24,8 @@ def test_rrf_dedup_versions_and_scores():
 
 def test_keyword_exact_and_bm25(settings,repo):
     r=RetrievalService(settings,repo,Vectors(),Reranker())
-    assert r.keyword('E11.900x001','disease','test',5)[0]['exact_code']
+    assert not r.keyword('E11.900x001','disease','test',5)
+    assert r.exact_target('E11.900x001','disease','test')
     assert r.keyword('2型糖尿病','disease','test',5)[0]['clinical_name']=='2型糖尿病'
     assert r.keyword('腹腔镜胆囊','procedure','test',5)[0]['clinical_code']=='00.0100x001'
 

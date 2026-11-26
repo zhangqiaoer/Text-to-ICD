@@ -40,10 +40,11 @@ def evidence_span(text, term):
     if not k:
         return None
     key, index = _evidence_map(text)
-    start = key.find(k)
-    if start < 0:
+    pattern = r'[ \t]+'.join(re.escape(part) for part in k.split(' '))
+    match = re.search(pattern, key)
+    if match is None:
         return None
-    return text[index[start]:index[start + len(k) - 1] + 1]
+    return text[index[match.start()]:index[match.end() - 1] + 1]
 
 
 def _outside_parts(text, separators, whitespace=False):

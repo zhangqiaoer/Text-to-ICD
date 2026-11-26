@@ -4,7 +4,7 @@ import re
 from app.core.errors import ServiceError
 from app.core.logging import timed,event
 from app.models.schemas import Decision, Target
-from app.services.text import normalize,split_targets,relation_queries
+from app.services.text import normalize,split_targets,relation_queries,evidence_span
 from app.services.lab_result import result_queries, result_conflicts
 from app.services.mapping import resolve_mapping,resolve_candidate_mapping
 from app.services.rules import review_reasons
@@ -106,11 +106,9 @@ class CodingService:
                     # when BM25 drops +/- or a backend is unavailable.
                     batches=[];errors=[];stages={}
                     preferred={row['id']:row for row in equivalent}
-                    if unified:
-                        preferred.update((row['id'], row) for row in exact_rows if row['coding_type']==kind)
-                    if target.smart:
-                        for row in exact_rows:
-                            preferred.setdefault(row['id'],row)
+                    for row in exact_rows:
+                        if row['coding_type'] == kind:
+                            preferred.setdefault(row['id'], row)
                     for piece in pieces:
                         if unified and piece == text:
                             batch,issues,clock=whole_recall[kind],[],{}
@@ -126,9 +124,9 @@ class CodingService:
                         for batch in batches:
                             if rank<len(batch) and batch[rank]['id'] not in seen_ids:
                                 seen_ids.add(batch[rank]['id']);candidates.append(dict(batch[rank]))
+                    candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
+                    candidates.sort(key=lambda row: row['id'] not in preferred)
                     if unified:
-                        candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
-                        candidates.sort(key=lambda row: row['id'] not in preferred)
                         for row in candidates:
                             cid=row['id']
                             row['retrieval_origins']=[origin for origin, present in (
@@ -138,7 +136,6 @@ class CodingService:
                             ) if present]
                     if target.smart:
                         basis=target.source_span or target.text
-                        candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
                         candidates=[c for c in candidates if not result_conflicts(basis,c['clinical_name'])]
                         priority={key:i for i,key in enumerate(preferred)}
                         candidates.sort(key=lambda c:priority.get(c['id'],len(priority)))
@@ -192,12 +189,13 @@ class CodingService:
                     if decision.status=='no_match' and group['candidates']:
                         decision.status='need_review'
                         decision.reason=(decision.reason+'；模型未选中候选，保留检索结果供人工审核')[:160]
-                    evidence = [decision.input_text] if decision.input_text else []
+                    source_text = evidence_span(request.text, group['retrieval_query']) if unified else None
+                    evidence = [source_text or decision.input_text] if source_text or decision.input_text else []
                     internal=Decision(code=chosen['clinical_code'] if chosen else None,
                                       candidate_id=decision.candidate_id, status=decision.status,
                                       reason=decision.reason, evidence=evidence,
                                       missing_information=decision.missing_information)
-                    work.append((group,decision.input_text or group['retrieval_query'],internal))
+                    work.append((group,source_text or decision.input_text or group['retrieval_query'],internal))
                 if len(work)>maximum: raise ServiceError('too_many_llm_targets','模型输出目标超过数量限制')
                 llm_completed=True
             except ServiceError as exc:
@@ -257,6 +255,10 @@ class CodingService:
                         'recommendation':{'rank':1,**{k:v for k,v in decision.model_dump().items() if k in Decision.model_fields}},
                         'sources':selected['sources'] if selected else [],
                         'variants':selected.get('variants',[]) if selected else [],'warnings':group['warnings']}
+                if unified:
+                    source_text = evidence_span(request.text, group['retrieval_query'])
+                    result.update(source_text=source_text, search_term=group['retrieval_query'])
+                    result['input_text'] = source_text or group['retrieval_query']
                 if request.return_candidates:
                     with timed('candidate_mapping',stages): result['candidates']=[self.public_candidate(c,request.debug) for c in candidates[:request.top_k]]
                 stages['target_total_ms']=round((time.perf_counter()-start)*1000,3)
