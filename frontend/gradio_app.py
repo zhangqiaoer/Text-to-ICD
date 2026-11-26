@@ -67,7 +67,7 @@ def table_status(value, category):
 def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
     started=time.perf_counter()
     if mode == 'llm_extract': kind = 'auto'
-    endpoint='/api/v1/coding/recommend-extracted' if mode=='llm_extract' else '/api/v1/coding/recommend'
+    endpoint='/api/v1/coding/recommend'
     try:
         data=api('POST',endpoint,{'text':text,'coding_type':kind,'top_k':int(k),'enable_rerank':rerank,'enable_llm':llm,'debug':True},key)
     except Exception as exc:
@@ -89,7 +89,7 @@ def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
                               [candidate.get(k) for k in ['keyword_score','vector_score','rrf_rank','reranker_score','final_rank']])
     timing_rows,analysis=timing_view(data,client_ms)
     status_text=f"后端 {data['processing_time_ms']} ms；API 往返 {client_ms:.2f} ms；状态 {data['status']}"
-    if mode=='llm_extract':
+    if 'extraction' in data:
         extraction=data.get('extraction',{})
         if data.get('extraction_fallback'):
             status_text+='；AI 未抽取术语，已使用原文精确查询'
@@ -117,7 +117,7 @@ def build_ui():
             with gr.Row(elem_classes=['icd-layout']):
                 with gr.Column(scale=4,min_width=320,elem_classes=['icd-card','icd-input-card']):
                     gr.HTML('<div class="icd-card-title"><span>01</span><strong>查询信息</strong></div>')
-                    mode=gr.Dropdown([('常规编码（规则分段）','rules'),('智能编码（AI 术语抽取）','llm_extract')],value='rules',label='处理方式')
+                    mode=gr.State('rules')
                     text=gr.Textbox(label='医学文本',lines=7,placeholder='输入疾病或手术名称，多个目标可分行或用分号分隔',elem_id='icd-text')
                     kind=gr.Dropdown([('自动识别','auto'),('疾病编码','disease'),('手术与操作编码','procedure')],value='auto',label='编码类型')
                     k=gr.Slider(1,30,value=5,step=1,label='展示候选数量')
@@ -152,7 +152,6 @@ def build_ui():
                         check=gr.Button('刷新服务状态',size='sm')
                         states=gr.JSON(label='服务状态')
             gr.HTML('<footer class="icd-footer">临床编码及医保映射来自本地编码库　·　查询结果须结合原文审核</footer>')
-        mode.change(lambda selected: (gr.update(placeholder=('输入完整医学文本，多个疾病或手术目标由 AI 自动识别提取' if selected == 'llm_extract' else '输入疾病或手术名称，多个目标可分行或用分号分隔')), gr.update(visible=selected != 'llm_extract', **({'value':'auto'} if selected == 'llm_extract' else {})), gr.update(visible=selected == 'llm_extract'), extraction_view(), status_view([]), [], [], '', [], '', {}), inputs=[mode], outputs=[text,kind,extraction_panel,extraction_html,status_html,rows,candidates,elapsed,timing_table,analysis,detail], queue=False, api_name=False)
         show_timings.change(lambda visible:gr.update(visible=visible),[show_timings],[timing_panel],queue=False,api_name=False)
         run.click(lambda: ([], [], '正在处理…', [], '', {}, '<div class="icd-empty">正在识别术语…</div>', status_view([])), outputs=[rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html], queue=False, api_name=False).then(lambda text,kind,k,rerank,llm,mode:recommend(text,kind,k,rerank,llm,mode=mode),[text,kind,k,rerank,llm,mode],[rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html])
         clear.click(lambda:('',[],[],'',[],'',{},extraction_view(),status_view([])),outputs=[text,rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html])

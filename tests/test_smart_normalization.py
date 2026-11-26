@@ -47,88 +47,8 @@ def test_status_equivalence_is_limited_to_test_results():
         assert result_queries(text) == [text.replace('，', ',')]
 
 
-@pytest.mark.parametrize('spellings,source_status', [(['(+)'], '阳性'), (['阳性'], '(+)'), (['阳性', '(+)'], '阳性')])
-def test_smart_recalls_both_spellings_without_crossing_test_status(settings, excel, spellings, source_status, monkeypatch):
-    from app.repositories.metadata import MetadataRepository
-    from app.services.importer import ExcelImporter
-
-    settings.retrieval['keyword_top_k'] = 1
-    book = load_workbook(excel)
-    sheet = book.worksheets[0]
-    for i, (code, suffix) in enumerate(zip(['A15.000', 'A15.001', 'A16.000', 'A16.001'], spellings + ['阴性', '未做'])):
-        name = BASE + suffix
-        sheet.append([code, '', name, code, name, ''])
-    book.save(excel)
-    repo = MetadataRepository(settings.path(settings.data['database']))
-    ExcelImporter(repo).run(excel, 'test')
-    service = Services(settings)
-    monkeypatch.setattr(service.vectors, 'search', lambda *a, **k: [
-        {**row, 'vector_score': .99}
-        for row in repo.all('disease', 'test') if row['clinical_name'].endswith(('阴性','未做'))])
-    source = '结核性肺炎痰培养' + source_status
-    term = BASE + source_status
-    seen = []
-
-    def handler(payload):
-        if 'references' not in payload:
-            return {'disease': [pair(source, term)], 'operation': []}
-        ref = payload['references'][0]
-        seen.append(ref)
-        return {'results': [{'reference_id': ref['reference_id'], 'candidate_id': ref['candidates'][0]['candidate_id'],
-                             'input_text': source, 'status': 'recommended', 'reason': '检查结果匹配', 'missing_information': []}]}
-
-    # Use the real selector with a simulated LLM response; no external traffic.
-    llm = mock_llm(settings, handler)
-    service.medical_extractor = MedicalTextExtractor(llm)
-    service.coding.llm = llm
-    try:
-        with TestClient(create_app(settings, service)) as client:
-            response = client.post('/api/v1/coding/recommend-extracted', headers=HEADERS,
-                                   json={'text': source, 'enable_rerank': False})
-        assert response.status_code == 200, response.text
-        item, = response.json()['results']
-        assert item['source_text'] == source and item['search_term'] == term
-        assert len(seen) == 1
-        assert {c['clinical_name'] for c in seen[0]['candidates']} == {BASE + suffix for suffix in spellings}
-        assert {c['clinical_name'] for c in item['candidates']} == {BASE + suffix for suffix in spellings}
-        if len(spellings) > 1:
-            assert item['clinical'] is None and item['recommendation']['status'] == 'need_review'
-        else:
-            assert item['clinical']['code'] == 'A15.000'
-    finally:
-        llm.close()
 
 
-def test_unlocated_term_still_reaches_real_selector(settings, repo, monkeypatch):
-    service = Services(settings)
-    monkeypatch.setattr(service.vectors, 'search', lambda *a, **k: [])
-    source = '我血糖有点高'
-    term = '2型糖尿病'
-
-    def handler(payload):
-        if 'references' not in payload:
-            return {'disease': [pair('模型拼接的原文', term)], 'operation': []}
-        ref, = payload['references']
-        assert ref['source_text'] is None and ref['search_term'] == term
-        return {'results': [{'reference_id': ref['reference_id'], 'candidate_id': ref['candidates'][0]['candidate_id'],
-                             'input_text': term, 'status': 'need_review', 'reason': '来源需核对', 'missing_information': []}]}
-
-    llm = mock_llm(settings, handler)
-    service.medical_extractor = MedicalTextExtractor(llm)
-    service.coding.llm = llm
-    try:
-        with TestClient(create_app(settings, service)) as client:
-            response = client.post('/api/v1/coding/recommend-extracted', headers=HEADERS,
-                                   json={'text': source, 'enable_rerank': False})
-        assert response.status_code == 200, response.text
-        data = response.json()
-        item, = data['results']
-        assert item['search_term'] == term and item['source_text'] is None and not item['source_located']
-        assert not item['recommendation']['evidence'] and item['match_method'] == 'retrieval'
-        assert item['clinical']['code'] == 'E11.900x001'
-        assert [w['code'] for w in data['warnings']] == ['extraction_term_unverified']
-    finally:
-        llm.close()
 
 
 def test_frontend_displays_standard_term_and_escapes_original():

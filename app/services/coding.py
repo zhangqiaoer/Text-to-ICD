@@ -3,7 +3,7 @@ import uuid
 import re
 from app.core.errors import ServiceError
 from app.core.logging import timed,event
-from app.models.schemas import Decision
+from app.models.schemas import Decision, Target
 from app.services.text import normalize,split_targets,relation_queries
 from app.services.lab_result import result_queries, result_conflicts
 from app.services.mapping import resolve_mapping,resolve_candidate_mapping
@@ -13,7 +13,7 @@ class CodingService:
     def __init__(self,settings,metadata,retrieval,llm):
         self.settings,self.meta,self.retrieval,self.llm=settings,metadata,retrieval,llm
 
-    def run(self,request,request_id=None,search_only=False,targets_override=None):
+    def run(self,request,request_id=None,search_only=False,targets_override=None,unified=False):
         started=time.perf_counter()
         timings,warnings={},[]
         version=request.source_version or self.settings.data['source_version']
@@ -27,6 +27,14 @@ class CodingService:
             dictionaries=[indexes[(k,version)].names for k in kinds if (k,version) in indexes]
             is_known=lambda name:any(normalize(name) in d for d in dictionaries)
             targets=split_targets(text,request.coding_type,is_known=is_known) if targets_override is None else targets_override
+            if unified:
+                whole = re.sub(r'[。!?]+$', '', text).rstrip()
+                whole_hits = [(whole, kind) for kind in kinds
+                              if whole and self.retrieval.exact_target(whole, kind, version)]
+                if whole_hits:
+                    targets = [Target(text=term, coding_type=kind) for term, kind in whole_hits]
+                unique = {(normalize(t.text), t.coding_type): t for t in targets}
+                targets = list(unique.values())
             if not targets or not any(re.search(r'[A-Za-z0-9\u4e00-\u9fff]',t.text) for t in targets):
                 raise ServiceError('no_valid_target','输入没有有效医学目标',422)
         maximum=self.settings.api['max_targets']
@@ -35,6 +43,12 @@ class CodingService:
         exact_work=[]
         retrieval_piece_count=0
         with timed('retrieval_total',timings):
+            whole_recall = {}
+            if unified:
+                for kind in kinds:
+                    rows, issues, _ = self.retrieval.search(text, kind, version, request.enable_rerank)
+                    whole_recall[kind] = rows
+                    warnings.extend({**issue, 'scope': 'whole_text', 'coding_type': kind} for issue in issues)
             for i,target in enumerate(targets):
                 pieces=relation_queries(target.text,is_known) if targets_override is None else [target.text]
                 equivalent=[]
@@ -67,7 +81,7 @@ class CodingService:
                     if len(variants)==1:
                         rid=f'{i}:{exact_row["coding_type"]}'
                         group={'reference_id':rid,'query_index':i,'query':target.scope_text or target.text,'retrieval_query':target.text,
-                               'coding_type':exact_row['coding_type'],'candidates':[exact_row],'warnings':[], 'timings':{},
+                               'coding_type':exact_row['coding_type'],'candidates':[dict(exact_row, retrieval_origins=['exact'] + (['whole_text'] if any(r['id']==exact_row['id'] for r in whole_recall.get(exact_row['coding_type'],[])) else []))],'warnings':[], 'timings':{},
                                'match_method':'exact_code' if normalize(target.text).lower()==normalize(exact_row['clinical_code']).lower() else 'exact_name'}
                         groups[rid]=group
                         decision=Decision(code=exact_row['clinical_code'],candidate_id=exact_row['id'],status='recommended',
@@ -86,19 +100,36 @@ class CodingService:
                     # when BM25 drops +/- or a backend is unavailable.
                     batches=[];errors=[];stages={}
                     preferred={row['id']:row for row in equivalent}
+                    if unified:
+                        preferred.update((row['id'], row) for row in exact_rows if row['coding_type']==kind)
                     if target.smart:
                         for row in exact_rows:
                             preferred.setdefault(row['id'],row)
                     for piece in pieces:
-                        batch,issues,clock=self.retrieval.search(piece,kind,version,request.enable_rerank)
+                        if unified and piece == text:
+                            batch,issues,clock=whole_recall[kind],[],{}
+                        else:
+                            batch,issues,clock=self.retrieval.search(piece,kind,version,request.enable_rerank)
                         batches.append(batch);errors.extend(issues)
                         for key,value in clock.items():stages[key]=stages.get(key,0)+value
+                    if unified and text not in pieces:
+                        batches.append(whole_recall[kind])
                     # Round-robin preserves candidates from every retrieval view.
                     candidates=[];seen_ids=set()
                     for rank in range(max((len(batch) for batch in batches),default=0)):
                         for batch in batches:
                             if rank<len(batch) and batch[rank]['id'] not in seen_ids:
                                 seen_ids.add(batch[rank]['id']);candidates.append(dict(batch[rank]))
+                    if unified:
+                        candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
+                        candidates.sort(key=lambda row: row['id'] not in preferred)
+                        for row in candidates:
+                            cid=row['id']
+                            row['retrieval_origins']=[origin for origin, present in (
+                                ('exact', cid in preferred),
+                                ('target', any(any(c['id']==cid for c in batch) for batch in batches[:len(pieces)])),
+                                ('whole_text', any(c['id']==cid for c in whole_recall[kind]))
+                            ) if present]
                     if target.smart:
                         basis=target.source_span or target.text
                         candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
@@ -112,7 +143,7 @@ class CodingService:
                         if threshold is not None:
                             before=len(candidates)
                             scored=[c for c in candidates if c.get('vector_score') is not None]
-                            candidates=[c for c in candidates if c.get('vector_score') is None or c['vector_score'] >= threshold]
+                            candidates=[c for c in candidates if c['id'] in preferred or c.get('vector_score') is None or c['vector_score'] >= threshold]
                             if scored and not any(c.get('vector_score', 0) >= threshold for c in scored):
                                 issue={'code':'low_vector_similarity','message':f'最高向量相似度低于阈值 {threshold:.2f}，不进入 LLM 编码'}
                                 errors.append(issue)
@@ -129,7 +160,7 @@ class CodingService:
                         groups[rid].update(smart=True, source_span=target.source_span,
                                            equivalent_ids={row['id'] for row in equivalent},
                                            equivalent_codes={row['clinical_code'] for row in equivalent})
-        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]} for g in groups.values() if g['candidates'] and not g.get('match_method')]
+        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]} for g in groups.values() if g['candidates'] and (unified or not g.get('match_method'))]
         work=list(exact_work)
         llm_completed=False
         if use_llm and references:
@@ -150,6 +181,11 @@ class CodingService:
                                       candidate_id=decision.candidate_id, status=decision.status,
                                       reason=decision.reason, evidence=evidence,
                                       missing_information=decision.missing_information)
+                    if unified and group.get('match_method'):
+                        # Keep the unique database match if the model abstains.
+                        if chosen is None:
+                            continue
+                        work=[entry for entry in work if entry[0] is not group]
                     work.append((group,decision.input_text or group['retrieval_query'],internal))
                 if len(work)>maximum: raise ServiceError('too_many_llm_targets','模型输出目标超过数量限制')
                 llm_completed=True
@@ -229,7 +265,7 @@ class CodingService:
         return response
 
     def public_candidate(self,row,debug):
-        keys=['id','coding_type','source_version','clinical_code','clinical_name','additional_code','raw_clinical_code','code_field','final_rank','exact_code','exact_name']
+        keys=['id','coding_type','source_version','clinical_code','clinical_name','additional_code','raw_clinical_code','code_field','final_rank','exact_code','exact_name','retrieval_origins']
         if debug: keys+=['keyword_score','vector_score','rrf_score','rrf_rank','reranker_score','sources']
         candidate={k:row[k] for k in keys if k in row}
         candidate['candidate_id']=row['id']

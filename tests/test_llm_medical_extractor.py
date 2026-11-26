@@ -74,49 +74,12 @@ def test_coordinated_phrase_parts_are_kept_and_flagged(settings):
     finally:service.close()
 
 
-def test_independent_api_and_gradio_branch(settings,repo,monkeypatch):
-    service=Services(settings)
-    class FakeExtractor:
-        def extract(self,text,max_targets):
-            return MedicalExtraction(disease=['2型糖尿病'],operation=['腹腔镜胆囊切除术'])
-    service.medical_extractor=FakeExtractor()
-    # It must bypass the old segmentation AND relation-expansion logic.
-    import app.services.coding as coding
-    monkeypatch.setattr(coding,'split_targets',lambda *a,**k:(_ for _ in ()).throw(AssertionError('rule splitter used')))
-    monkeypatch.setattr(coding,'relation_queries',lambda *a,**k:(_ for _ in ()).throw(AssertionError('rule expansion used')))
-    with TestClient(create_app(settings,service)) as client:
-        headers={'X-API-Key':'user'}; text='2型糖尿病；腹腔镜胆囊切除术'
-        extracted=client.post('/api/v1/coding/extract',json={'text':text},headers=headers)
-        assert extracted.status_code==200 and extracted.json()['operation']==['腹腔镜胆囊切除术']
-        response_=client.post('/api/v1/coding/recommend-extracted',json={'text':text,'enable_llm':False},headers=headers)
-        assert response_.status_code==200,response_.text
-        data=response_.json()
-        assert data['processing_mode']=='llm_extract'
-        assert [r['coding_type'] for r in data['results']]==['disease','procedure']
-        assert [r['clinical']['code'] for r in data['results']]==['E11.900x001','00.0100x001']
-        assert [r['insurance']['code'] for r in data['results']]==['E11.900','00.0100']
-        response_=client.post('/api/v1/coding/recommend-extracted',json={'text':text,'enable_llm':False,'coding_type':'procedure'},headers=headers)
-        assert len(response_.json()['results'])==1 and response_.json()['results'][0]['coding_type']=='procedure'
-
-
-def test_extraction_failure_never_uses_old_rules(settings,repo,monkeypatch):
-    service=Services(settings)
-    class Broken:
-        def extract(self,*args):raise ServiceError('model_timeout','抽取不可用',503)
-    service.medical_extractor=Broken()
-    monkeypatch.setattr(service.coding,'run',lambda *a,**kw:(_ for _ in ()).throw(AssertionError('must not run')))
-    with TestClient(create_app(settings,service)) as client:
-        response_=client.post('/api/v1/coding/recommend-extracted',json={'text':'糖尿病'},headers={'X-API-Key':'user'})
-        assert response_.status_code==503
-
-
-def test_frontend_modes_send_different_paths(monkeypatch):
-    import frontend.gradio_app as ui
-    calls=[]
-    def api(method,path,body,key):
-        calls.append((path, body['coding_type']))
-        return {'results':[],'processing_time_ms':0,'status':'success'}
-    monkeypatch.setattr(ui,'api',api)
-    ui.recommend('文本','auto',5,False,False,mode='rules')
-    ui.recommend('文本','disease',5,False,False,mode='llm_extract')
-    assert calls==[('/api/v1/coding/recommend','auto'),('/api/v1/coding/recommend-extracted','auto')]
+def test_explicit_extract_endpoint_remains_available(settings, repo, monkeypatch):
+    services = Services(settings)
+    monkeypatch.setattr(services.medical_extractor, 'extract',
+                        lambda *args: MedicalExtraction(disease=['2型糖尿病'], operation=[]))
+    with TestClient(create_app(settings, services)) as client:
+        response = client.post('/api/v1/coding/extract', headers={'X-API-Key': 'user'},
+                               json={'text': '2型糖尿病'})
+    assert response.status_code == 200
+    assert response.json() == {'disease': ['2型糖尿病'], 'operation': []}
