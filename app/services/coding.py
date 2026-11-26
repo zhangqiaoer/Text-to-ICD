@@ -18,6 +18,7 @@ class CodingService:
         timings,warnings={},[]
         version=request.source_version or self.settings.data['source_version']
         use_llm=request.enable_llm and not search_only
+        whole_exact_id = None
         with timed('text_processing',timings):
             text=normalize(request.text)
             if not text: raise ServiceError('empty_text','输入不可为空白',422)
@@ -29,10 +30,15 @@ class CodingService:
             targets=split_targets(text,request.coding_type,is_known=is_known) if targets_override is None else targets_override
             if unified:
                 whole = re.sub(r'[。!?]+$', '', text).rstrip()
-                whole_hits = [(whole, kind) for kind in kinds
-                              if whole and self.retrieval.exact_target(whole, kind, version)]
+                whole_hits = [row for kind in kinds
+                              for row in self.retrieval.exact_target(whole, kind, version)] if whole else []
                 if whole_hits:
-                    targets = [Target(text=term, coding_type=kind) for term, kind in whole_hits]
+                    matched_kinds = dict.fromkeys(row['coding_type'] for row in whole_hits)
+                    targets = [Target(text=whole, coding_type=kind) for kind in matched_kinds]
+                if len(whole_hits) == 1:
+                    row = whole_hits[0]
+                    if len(self.meta.exact(row['coding_type'], row['clinical_code'], version)) == 1:
+                        whole_exact_id = row['id']
                 unique = {(normalize(t.text), t.coding_type): t for t in targets}
                 targets = list(unique.values())
             if not targets or not any(re.search(r'[A-Za-z0-9\u4e00-\u9fff]',t.text) for t in targets):
@@ -44,7 +50,7 @@ class CodingService:
         retrieval_piece_count=0
         with timed('retrieval_total',timings):
             whole_recall = {}
-            if unified:
+            if unified and whole_exact_id is None:
                 for kind in kinds:
                     rows, issues, _ = self.retrieval.search(text, kind, version, request.enable_rerank)
                     whole_recall[kind] = rows
@@ -74,7 +80,7 @@ class CodingService:
                 # A model rewrite is only a query, not an automatic exact recommendation.
                 # With recognized result variants, consider all equivalent records first.
                 literal=not target.smart or (target.source_span and normalize(target.source_span)==normalize(target.text))
-                if (not search_only and literal and len(pieces)==1 and len(exact_rows)==1
+                if (not search_only and literal and (len(pieces)==1 or whole_exact_id is not None) and len(exact_rows)==1
                         and not any(row['id']!=exact_rows[0]['id'] for row in equivalent)):
                     exact_row=exact_rows[0]
                     variants=self.meta.exact(exact_row['coding_type'],exact_row['clinical_code'],version)
@@ -160,7 +166,8 @@ class CodingService:
                         groups[rid].update(smart=True, source_span=target.source_span,
                                            equivalent_ids={row['id'] for row in equivalent},
                                            equivalent_codes={row['clinical_code'] for row in equivalent})
-        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]} for g in groups.values() if g['candidates'] and (unified or not g.get('match_method'))]
+        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]} for g in groups.values() if g['candidates'] and (unified or not g.get('match_method'))
+                    and not (whole_exact_id is not None and g.get('match_method'))]
         work=list(exact_work)
         llm_completed=False
         if use_llm and references:

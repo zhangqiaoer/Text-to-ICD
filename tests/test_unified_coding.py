@@ -59,8 +59,12 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
                              json=CodingRequest(text=query).model_dump())
     assert result.status_code == 200, result.text
     response = result.json()
-    assert ('search', normalize(query), 'disease') in calls
-    assert ('search', normalize(query), 'procedure') in calls
+    if len(expected) == 1:
+        assert not any(call[0] == 'search' for call in calls)
+        assert not selections
+    else:
+        assert ('search', normalize(query), 'disease') in calls
+        assert ('search', normalize(query), 'procedure') in calls
+        assert len(selections) == len(expected)
     assert ('exact', normalize(query).rstrip('。'), 'disease') in calls
     assert [r['clinical']['code'] for r in response['results']] == expected
-    assert len(selections) == len(expected)
