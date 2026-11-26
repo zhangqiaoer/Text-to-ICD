@@ -31,7 +31,7 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
             calls.append(('search', text, kind))
             if kind == 'procedure':
                 return [procedure, procedure], [], {}
-            return [], [], {}
+            return [disease], [], {}
 
     class LLM:
         def decide_many(self, text, references):
@@ -39,6 +39,8 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
             for ref in references:
                 ids = [row['id'] for row in ref['candidates']]
                 assert len(ids) == len(set(ids))
+                assert disease['id'] not in ids
+                assert ref['retrieval_query'] != '2型糖尿病'
                 if ref['coding_type'] == 'procedure' and ref['retrieval_query'] != '2型糖尿病':
                     assert ref['candidates'][0]['retrieval_origins'] == ['target', 'whole_text']
                 if ref['coding_type'] == 'disease' or len(expected) > 1:
@@ -65,6 +67,7 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
     else:
         assert ('search', normalize(query), 'disease') in calls
         assert ('search', normalize(query), 'procedure') in calls
-        assert len(selections) == len(expected)
+        assert len(selections) == len(expected) - 1
+        assert not any(call[:2] == ('search', '2型糖尿病') for call in calls)
     assert ('exact', normalize(query).rstrip('。'), 'disease') in calls
     assert [r['clinical']['code'] for r in response['results']] == expected

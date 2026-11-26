@@ -80,7 +80,7 @@ class CodingService:
                 # A model rewrite is only a query, not an automatic exact recommendation.
                 # With recognized result variants, consider all equivalent records first.
                 literal=not target.smart or (target.source_span and normalize(target.source_span)==normalize(target.text))
-                if (not search_only and literal and (len(pieces)==1 or whole_exact_id is not None) and len(exact_rows)==1
+                if (not search_only and literal and (len(pieces)==1 or unified) and len(exact_rows)==1
                         and not any(row['id']!=exact_rows[0]['id'] for row in equivalent)):
                     exact_row=exact_rows[0]
                     variants=self.meta.exact(exact_row['coding_type'],exact_row['clinical_code'],version)
@@ -166,8 +166,17 @@ class CodingService:
                         groups[rid].update(smart=True, source_span=target.source_span,
                                            equivalent_ids={row['id'] for row in equivalent},
                                            equivalent_codes={row['clinical_code'] for row in equivalent})
-        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]} for g in groups.values() if g['candidates'] and (unified or not g.get('match_method'))
-                    and not (whole_exact_id is not None and g.get('match_method'))]
+        if unified:
+            exact_ids = {decision.candidate_id for _, _, decision in exact_work}
+            for group in groups.values():
+                if group.get('match_method'):
+                    continue
+                group['candidates'] = [row for row in group['candidates']
+                                       if row['id'] not in exact_ids or 'exact' in row.get('retrieval_origins', ())]
+                for rank, row in enumerate(group['candidates'], 1):
+                    row['final_rank'] = rank
+        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]}
+                    for g in groups.values() if g['candidates'] and not g.get('match_method')]
         work=list(exact_work)
         llm_completed=False
         if use_llm and references:
@@ -188,11 +197,6 @@ class CodingService:
                                       candidate_id=decision.candidate_id, status=decision.status,
                                       reason=decision.reason, evidence=evidence,
                                       missing_information=decision.missing_information)
-                    if unified and group.get('match_method'):
-                        # Keep the unique database match if the model abstains.
-                        if chosen is None:
-                            continue
-                        work=[entry for entry in work if entry[0] is not group]
                     work.append((group,decision.input_text or group['retrieval_query'],internal))
                 if len(work)>maximum: raise ServiceError('too_many_llm_targets','模型输出目标超过数量限制')
                 llm_completed=True
