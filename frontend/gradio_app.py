@@ -64,6 +64,12 @@ def table_status(value, category):
     label, style = labels.get(value, (str(value or '未知'), 'neutral'))
     return f'<span class="icd-badge icd-badge-{style}">{escape(label)}</span>'
 
+def display_clinical_code(code, code_field):
+    if code and code_field == 'additional_code':
+        return f'{code}（附加码）'
+    return code
+
+
 def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
     started=time.perf_counter()
     if mode == 'llm_extract': kind = 'auto'
@@ -81,10 +87,10 @@ def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
         original=r.get('source_text') or r.get('original_text')
         if not original:
             original='未定位原文，请人工核对' if mode=='llm_extract' and r.get('source_located') is False else r['input_text']
-        rows.append([original,r['coding_type'],c.get('code'),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
+        rows.append([original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
         for candidate in r.get('candidates',[]):
             insurance=candidate.get('insurance',{})
-            candidates.append([label or r['input_text'],candidate.get('clinical_code'),candidate.get('clinical_name'),
+            candidates.append([label or r['input_text'],display_clinical_code(candidate.get('clinical_code'), candidate.get('code_field')),candidate.get('clinical_name'),
                                insurance.get('code'),insurance.get('name'),table_status(insurance.get('mapping_status'),'mapping')]+
                               [candidate.get(k) for k in ['keyword_score','vector_score','rrf_rank','reranker_score','final_rank']])
     timing_rows,analysis=timing_view(data,client_ms)
