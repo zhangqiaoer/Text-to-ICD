@@ -42,6 +42,6 @@ def test_frontend_callback_returns_timing_table(settings,repo,monkeypatch):
     import frontend.gradio_app as ui
     response=service(settings,repo).run(CodingRequest(text='2型糖尿病',enable_llm=False,enable_rerank=False,debug=True))
     monkeypatch.setattr(ui,'api',lambda *args,**kwargs:response)
-    result=ui.recommend('2型糖尿病','disease',5,False,False,'')
-    assert len(result)==8 and result[3]
+    result=ui.recommend('2型糖尿病')
+    assert len(result)==7 and result[3]
     assert '耗时' in result[4] and result[5] is response

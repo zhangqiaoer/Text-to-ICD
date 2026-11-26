@@ -70,22 +70,21 @@ def display_clinical_code(code, code_field):
     return code
 
 
-def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
+def recommend(text):
     started=time.perf_counter()
-    if mode == 'llm_extract': kind = 'auto'
     endpoint='/api/v1/coding/recommend'
     try:
-        data=api('POST',endpoint,{'text':text,'coding_type':kind,'top_k':int(k),'enable_rerank':rerank,'enable_llm':llm,'debug':True},key)
+        data=api('POST',endpoint,{'text':text,'debug':True})
     except Exception as exc:
         message=str(exc) if isinstance(exc, gr.Error) else '请求失败，请检查 API 服务和模型状态。'
-        return [],[],message,[],'',{},'<span class="icd-badge icd-badge-error">识别失败</span><p class="icd-caption">请检查服务状态后重试。</p>','<span class="icd-badge icd-badge-error">请求失败</span>'
+        return [],[],message,[],'',{},'<span class="icd-badge icd-badge-error">请求失败</span>'
     client_ms=(time.perf_counter()-started)*1000
     rows,candidates=[],[]
     for r in data['results']:
         c,i,rec=r['clinical'] or {},r['insurance'],r['recommendation']
         original=r.get('source_text') or r.get('original_text')
         if not original:
-            original='未定位原文，请人工核对' if mode=='llm_extract' and r.get('source_located') is False else r['input_text']
+            original=r['input_text']
         rows.append([original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
         for candidate in r.get('candidates',[]):
             insurance=candidate.get('insurance',{})
@@ -94,19 +93,8 @@ def recommend(text,kind,k,rerank,llm,key="",mode="rules"):
                               [candidate.get(k) for k in ['keyword_score','vector_score','rrf_rank','reranker_score','final_rank']])
     timing_rows,analysis=timing_view(data,client_ms)
     status_text=f"后端 {data['processing_time_ms']} ms；API 往返 {client_ms:.2f} ms；状态 {data['status']}"
-    if 'extraction' in data:
-        extraction=data.get('extraction',{})
-        if data.get('extraction_fallback'):
-            status_text+='；AI 未抽取术语，已使用原文精确查询'
-        status_text+=f"；抽取疾病 {len(extraction.get('disease',[]))} 项，操作 {len(extraction.get('operation',[]))} 项"
-        notes=[w.get('message','') for w in data.get('warnings') or [] if w.get('message') and w.get('code')!='extraction_empty_exact_fallback']
-        if notes: status_text+='；'+'；'.join(dict.fromkeys(notes))
-        if not data.get('results') and not notes and not data.get('extraction_fallback'):
-            status_text+='；当前类型下无明确编码目标'
-    extraction_html=extraction_view(data.get("extraction")) if mode=="llm_extract" else extraction_view()
-    if data.get("extraction_fallback"):
-        extraction_html += '<p class="icd-caption">AI 未抽取到术语，已使用单句原文精确查询编码库。</p>'
-    return rows,candidates,status_text,timing_rows,analysis,data,extraction_html,status_view(data["results"])
+    return rows,candidates,status_text,timing_rows,analysis,data,status_view(data["results"])
+
 
 def status(key=""):
     return {'database':api('GET','/api/v1/data/statistics',key=key),'models':api('GET','/api/v1/models/status',key=key)}
@@ -122,31 +110,21 @@ def build_ui():
             with gr.Row(elem_classes=['icd-layout']):
                 with gr.Column(scale=4,min_width=320,elem_classes=['icd-card','icd-input-card']):
                     gr.HTML('<div class="icd-card-title"><span>01</span><strong>查询信息</strong></div>')
-                    mode=gr.State('rules')
                     text=gr.Textbox(label='医学文本',lines=7,placeholder='输入疾病或手术名称，多个目标可分行或用分号分隔',elem_id='icd-text')
-                    kind=gr.Dropdown([('自动识别','auto'),('疾病编码','disease'),('手术与操作编码','procedure')],value='auto',label='编码类型')
-                    k=gr.Slider(1,30,value=5,step=1,label='展示候选数量')
-                    with gr.Accordion('检索设置',open=False):
-                        rerank=gr.Checkbox(True,label='启用 Reranker')
-                        llm=gr.Checkbox(True,label='启用 LLM')
-                        show_timings=gr.Checkbox(False,label='显示阶段耗时')
                     with gr.Row(elem_classes=['icd-buttons']):
                         run=gr.Button('开始编码查询',variant='primary',scale=3)
                         clear=gr.Button('清空',scale=1)
                     gr.Markdown('检索结果供编码人员审核。',elem_classes=['icd-note'])
                 with gr.Column(scale=7,min_width=400,elem_classes=['icd-results']):
-                    with gr.Column(visible=False,elem_classes=['icd-card']) as extraction_panel:
-                        gr.HTML('<div class="icd-card-title"><span>02</span><strong>术语识别结果</strong></div>')
-                        extraction_html=gr.HTML(extraction_view())
                     with gr.Column(elem_classes=['icd-card']):
-                        gr.HTML('<div class="icd-card-title"><span>03</span><strong>编码与医保映射</strong></div>')
+                        gr.HTML('<div class="icd-card-title"><span>02</span><strong>编码与医保映射</strong></div>')
                         status_html=gr.HTML(status_view([]))
                         elapsed=gr.Textbox(label='执行状态',interactive=False,placeholder='输入医学文本后开始查询')
                         rows=gr.Dataframe(headers=['原始文本','类型','临床编码','临床名称','医保编码','医保名称','映射状态','推荐状态','理由'],interactive=False,label='推荐结果',elem_id='icd-recommendation-table',datatype=['str','str','str','str','str','str','html','html','str'])
                     with gr.Column(elem_classes=['icd-card']):
-                        gr.HTML('<div class="icd-card-title"><span>04</span><strong>候选编码</strong></div><p class="icd-caption">保留候选及对应医保映射，供人工核对。</p>')
+                        gr.HTML('<div class="icd-card-title"><span>03</span><strong>候选编码</strong></div><p class="icd-caption">保留候选及对应医保映射，供人工核对。</p>')
                         candidates=gr.Dataframe(datatype=['str','str','str','str','str','html','str','str','str','str','str'],label='候选临床编码及医保映射',headers=['目标','临床编码','临床名称','医保编码','医保名称','映射状态','BM25 分数','向量相似度','RRF 排名','Reranker 分数','最终排名'],interactive=False)
-                    with gr.Group(visible=False) as timing_panel:
+                    with gr.Accordion('阶段耗时',open=False):
                         with gr.Column(elem_classes=['icd-card']):
                             gr.Markdown('### 阶段耗时\nBM25 与向量召回并行，LLM 在检索后批量选码。')
                             timing_table=gr.Dataframe(label='耗时明细（毫秒）',headers=['范围','目标','阶段','耗时(ms)','占比(%)','说明'],interactive=False)
@@ -157,9 +135,10 @@ def build_ui():
                         check=gr.Button('刷新服务状态',size='sm')
                         states=gr.JSON(label='服务状态')
             gr.HTML('<footer class="icd-footer">临床编码及医保映射来自本地编码库　·　查询结果须结合原文审核</footer>')
-        show_timings.change(lambda visible:gr.update(visible=visible),[show_timings],[timing_panel],queue=False,api_name=False)
-        run.click(lambda: ([], [], '正在处理…', [], '', {}, '<div class="icd-empty">正在识别术语…</div>', status_view([])), outputs=[rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html], queue=False, api_name=False).then(lambda text,kind,k,rerank,llm,mode:recommend(text,kind,k,rerank,llm,mode=mode),[text,kind,k,rerank,llm,mode],[rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html])
-        clear.click(lambda:('',[],[],'',[],'',{},extraction_view(),status_view([])),outputs=[text,rows,candidates,elapsed,timing_table,analysis,detail,extraction_html,status_html])
+        outputs=[rows,candidates,elapsed,timing_table,analysis,detail,status_html]
+        run.click(lambda: ([], [], '正在处理…', [], '', {}, status_view([])),
+                  outputs=outputs, queue=False, api_name=False).then(recommend, [text], outputs)
+        clear.click(lambda: ('', [], [], '', [], '', {}, status_view([])), outputs=[text, *outputs])
         check.click(status,None,[states])
     return demo
 
