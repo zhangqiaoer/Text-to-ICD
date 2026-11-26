@@ -1,0 +1,40 @@
+# Python 环境与缓存
+.venv/
+.venv-linux/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.test_tmp/
+.mypy_cache/
+.ruff_cache/
+
+# 本地环境变量与真实配置
+.env
+.env.*
+!.env.example
+config/config.yaml
+config/local.yaml
+*.key
+*.pem
+
+# 数据库、索引、原始数据与模型
+data/
+models/
+test/vector_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.npy
+
+# 日志、临时文件与编辑器配置
+logs/
+*.log
+.DS_Store
+.idea/
+.vscode/
+.patch*
+.fix*
+.add_test.py
+.update_ui.py

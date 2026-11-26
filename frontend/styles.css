@@ -1,0 +1,96 @@
+body, .gradio-container { background: #f3f6fa !important; color: #182638; font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif !important; }
+.gradio-container { max-width: none !important; padding: 0 !important; }
+#icd-header { margin: 0 !important; padding: 0 !important; min-height: 0 !important; height: auto !important; flex: 0 0 auto !important; }
+.icd-topbar { min-height: 78px; background: #142c46; color: white; display: flex; align-items: center; justify-content: space-between; padding: 14px max(28px, calc((100vw - 1510px)/2)); }
+.icd-brand { display: flex; align-items: center; gap: 14px; }
+.icd-brand-logo { width: 48px; height: 48px; object-fit: contain; background: transparent; padding: 3px; }
+.icd-brand strong { display: block; color: #ffffff; font-size: 19px; letter-spacing: .035em; }
+.icd-brand small { display: block; color: #b7c8d8; font-size: 10px; letter-spacing: .1em; margin-top: 4px; }
+.icd-top-status { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; color: #c4d1dd !important; font-size: 12px; line-height: 1.3; }
+.icd-top-status strong { color: #ffffff !important; font-size: 13px; }
+.icd-top-status span { color: #c4d1dd !important; }
+#icd-workspace { max-width: 1510px; margin: 0 auto !important; padding: 8px 28px 22px !important; gap: 12px !important; }
+.icd-intro { margin-bottom: 2px; }.icd-eyebrow { color: #357083; font-size: 11px; font-weight: 700; letter-spacing: .15em; }
+.icd-intro h1 { font-size: 28px; margin: 7px 0 8px; color: #182638; }.icd-intro p { color: #718196; font-size: 14px; margin: 0; }
+.icd-layout { align-items: flex-start !important; gap: 24px !important; }.icd-results { gap: 18px !important; }
+.icd-card { background: white !important; border: 1px solid #e0e7ef !important; border-radius: 12px !important; box-shadow: 0 6px 26px #1b36550c; padding: 24px !important; gap: 15px !important; }
+.icd-card-title { display: flex; align-items: center; gap: 11px; padding-bottom: 15px; border-bottom: 1px solid #e8edf2; color: #223850; }
+.icd-card-title span { font-size: 11px; font-weight: 800; color: #3c7489; background: #e8f1f4; padding: 6px 7px; border-radius: 4px; }.icd-card-title strong { font-size: 16px; }
+.icd-caption, .icd-note { color: #718196; font-size: 12px; line-height: 1.6; margin: 0; }
+.icd-buttons button.primary { background: #245c75 !important; border-color: #245c75 !important; color: white !important; }.icd-buttons button.primary:hover { background: #1d4b61 !important; }
+.icd-footer { color: #8292a0; font-size: 11px; border-top: 1px solid #e1e7ee; padding-top: 15px; }
+@media (max-width: 800px) { .icd-layout { flex-direction: column !important; } .icd-layout > * { width: 100% !important; min-width: 0 !important; } #icd-workspace { padding: 10px 15px 24px !important; } .icd-topbar { padding: 14px 18px; } .icd-top-status { display: none; } }
+
+.icd-extract-head { display:flex; align-items:center; justify-content:space-between; gap:12px; color:#223850; }
+.icd-extract-counts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:16px 0; }
+.icd-extract-counts > div { background:#f5f8fb; border:1px solid #e3ebf2; border-radius:8px; padding:12px 16px; }
+.icd-extract-counts b { display:block; color:#183e55; font-size:24px; line-height:1.2; }
+.icd-extract-counts span { color:#718196; font-size:12px; }
+.icd-term-group { margin:14px 0; color:#223850; }
+.icd-term-group strong { display:block; margin-bottom:8px; font-size:13px; }
+.icd-term { display:inline-block; padding:5px 10px; margin:0 6px 7px 0; border-radius:15px; font-size:13px; }
+.icd-term-disease { background:#eff2f5; color:#344b5f; }
+.icd-term-operation { background:#e7f1f7; color:#286381; }
+.icd-empty { color:#8292a0; font-size:13px; }
+.icd-status-list { display:flex; flex-wrap:wrap; gap:8px; margin:3px 0; }
+.icd-status-item { display:inline-flex; align-items:center; gap:7px; color:#44586a; font-size:13px; }
+.icd-badge { display:inline-block; border-radius:12px; padding:3px 9px; font-size:12px; font-weight:600; }
+.icd-badge-success { color:#28734d; background:#e5f4eb; }
+.icd-badge-review { color:#925b19; background:#fff1dd; }
+.icd-badge-neutral { color:#667583; background:#edf0f3; }
+.icd-badge-error { color:#a33c3c; background:#fbe9e9; }
+
+
+/* Coding workspace: restrained contrast, compact controls and readable results. */
+body, .gradio-container { background: #f1f5f8 !important; }
+.gradio-container { --input-radius: 9px; }
+.icd-topbar { background: #142c46; border-radius: 0 0 14px 14px; box-shadow: 0 8px 22px #142c4617; }
+#icd-workspace { padding-top: 8px !important; gap: 18px !important; }
+.icd-intro { padding: 0 2px; }
+.icd-intro h1 { font-size: clamp(27px, 2.1vw, 34px); line-height: 1.25; letter-spacing: -.02em; }
+.icd-intro p { font-size: clamp(15px, 1vw, 17px); line-height: 1.6; }
+.icd-eyebrow { font-size: clamp(12px, .85vw, 14px); }
+.icd-layout { gap: 20px !important; }
+.icd-results { gap: 16px !important; }
+.icd-card { padding: 22px !important; border-color: #dce6ed !important; box-shadow: 0 4px 18px #183b5510; }
+.icd-card-title { padding-bottom: 12px; }
+.icd-card-title span { background: #e8f2f4; color: #317389; border-radius: 6px; }
+.icd-input-card label, .icd-input-card .block { font-size: 13px; }
+.icd-input-card textarea, .icd-input-card input { border-radius: 8px !important; }
+.icd-input-card textarea { line-height: 1.65; }
+.icd-input-card .wrap, .icd-input-card .form { box-shadow: none !important; }
+.icd-buttons button { min-height: 42px !important; border-radius: 8px !important; font-weight: 600; }
+.icd-buttons button.primary { background: #245f72 !important; }
+.icd-buttons button:not(.primary) { background: #f2f5f7 !important; color: #496074 !important; border: 1px solid #dce5eb !important; }
+.icd-caption, .icd-note { line-height: 1.65; }
+.icd-status-list { padding: 4px 0; }
+.icd-extract-counts > div { background: #f7fafb; }
+.icd-footer { padding-top: 16px; }
+@media (max-width: 800px) {
+  .icd-topbar { border-radius: 0 0 10px 10px; }
+  #icd-workspace { padding: 8px 14px 24px !important; }
+  .icd-card { padding: 18px !important; }
+  .icd-intro h1 { font-size: 27px; }
+}
+
+.icd-input-card .form { background: transparent !important; border: 0 !important; }
+
+
+/* Keep the page flush with the viewport and use one consistent light palette. */
+.gradio-container > .main { padding: 0 !important; }
+#icd-header, .icd-topbar { width: 100% !important; }
+.icd-topbar { border-radius: 0 !important; }
+html, body { color-scheme: light !important; }
+.icd-results table, .icd-results th, .icd-results td {
+  background: #ffffff !important;
+  color: #223850 !important;
+  border-color: #e0e7ef !important;
+}
+.icd-results th { background: #f5f8fa !important; color: #41576a !important; }
+
+#icd-header .html-container { padding: 0 !important; }
+
+
+/* Emphasize clinical and insurance codes in the recommendation table. */
+#icd-recommendation-table tbody td:nth-child(3),
+#icd-recommendation-table tbody td:nth-child(5) { font-weight: 700 !important; }

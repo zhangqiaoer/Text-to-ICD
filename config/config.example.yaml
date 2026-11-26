@@ -1,0 +1,80 @@
+data:
+  database: data/metadata.db
+  import_root: data
+  source_version: 湖北2.0
+  missing_primary_code: use_additional_code
+embedding:
+  provider: openai_compatible
+  model: BW-Med-bge-m3
+  revision: ''
+  base_url: http://172.16.40.32:8001/v1
+  api_key: ''
+  dimension: 1024
+  batch_size: 32
+  timeout: 60
+  max_retries: 2
+reranker:
+  provider: http
+  model: BW-Med-bge-reranker-v2-m3
+  base_url: http://172.16.40.32:8102/v1/rerank
+  api_key: ''
+  batch_size: 16
+  timeout: 60
+  max_retries: 2
+llm:
+  provider: openai_compatible
+  model: qwen3.8-27b
+  base_url: https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  api_key: ${LLM_API_KEY}
+  temperature: 0.0
+  max_tokens: 2048
+  timeout: 120
+  max_retries: 2
+  response_format:
+    type: json_schema
+  extra_body:
+    enable_thinking: false
+  request_logging:
+    enabled: true
+    save_input: true
+    save_output: true
+    path: logs/llm_io.jsonl
+    retention_days: 14
+milvus:
+  mode: local
+  local_path: data/milvus_icd.db
+  remote:
+    uri: http://127.0.0.1:19530
+    token: ''
+    user: ''
+    password: ''
+    db_name: default
+    secure: false
+    timeout: 10
+  collection_prefix: icd
+  metric_type: COSINE
+retrieval:
+  keyword_top_k: 20
+  vector_top_k: 20
+  fusion_top_k: 30
+  rerank_top_k: 10
+  rrf_k: 60
+  minimum_reranker_score: 0.1
+  medical_text_min_vector_score: 0.65
+  synonyms: {}
+  user_dictionary: null
+security:
+  api_key: ${API_KEY}
+  admin_key: ${ADMIN_API_KEY}
+api:
+  host: 127.0.0.1
+  port: 8006
+  batch_limit: 20
+  max_targets: 30
+ui:
+  host: 127.0.0.1
+  port: 17860
+logging:
+  directory: logs
+  retention_days: 14
+
