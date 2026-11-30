@@ -44,7 +44,7 @@ def extraction_view(extraction=None):
 def status_view(results):
     if not results:
         return '<div class="icd-empty">暂无编码结果</div>'
-    labels={'recommended':('推荐','success'),'need_review':('待审核','review'),'no_match':('无匹配','neutral')}
+    labels={'recommended':('推荐','success'),'need_review':('待审核','review'),'no_match':('无匹配','neutral'),'no_target':('无编码目标','neutral')}
     items=[]
     for result in results:
         status=(result.get('recommendation') or {}).get('status','')
@@ -59,7 +59,7 @@ def table_status(value, category):
         'not_selected': ('未选择', 'neutral'), 'missing_clinical': ('临床记录缺失', 'neutral'),
         'conflict': ('映射冲突', 'review'),
         'recommended': ('推荐', 'success'), 'need_review': ('待审核', 'review'),
-        'no_match': ('无匹配', 'neutral')
+        'no_match': ('无匹配', 'neutral'), 'no_target': ('无编码目标', 'neutral')
     }
     label, style = labels.get(value, (str(value or '未知'), 'neutral'))
     return f'<span class="icd-badge icd-badge-{style}">{escape(label)}</span>'
@@ -70,11 +70,11 @@ def display_clinical_code(code, code_field):
     return code
 
 
-def recommend(text):
+def recommend(text, kind="auto", k=5, rerank=True, llm=True):
     started=time.perf_counter()
     endpoint='/api/v1/coding/recommend'
     try:
-        data=api('POST',endpoint,{'text':text,'debug':True})
+        data=api('POST',endpoint,{'text':text,'coding_type':kind,'top_k':int(k),'enable_rerank':rerank,'enable_llm':llm,'debug':True})
     except Exception as exc:
         message=str(exc) if isinstance(exc, gr.Error) else '请求失败，请检查 API 服务和模型状态。'
         return [],[],message,[],'',{},'<span class="icd-badge icd-badge-error">请求失败</span>'
@@ -111,6 +111,12 @@ def build_ui():
                 with gr.Column(scale=4,min_width=320,elem_classes=['icd-card','icd-input-card']):
                     gr.HTML('<div class="icd-card-title"><span>01</span><strong>查询信息</strong></div>')
                     text=gr.Textbox(label='医学文本',lines=7,placeholder='输入疾病或手术名称，多个目标可分行或用分号分隔',elem_id='icd-text')
+                    kind=gr.Dropdown([('自动识别','auto'),('疾病编码','disease'),('手术与操作编码','procedure')],value='auto',label='编码类型')
+                    k=gr.Slider(1,30,value=5,step=1,label='展示候选数量')
+                    with gr.Accordion('检索设置',open=False):
+                        rerank=gr.Checkbox(True,label='启用 Reranker')
+                        llm=gr.Checkbox(True,label='启用 LLM')
+                        show_timings=gr.Checkbox(False,label='显示阶段耗时')
                     with gr.Row(elem_classes=['icd-buttons']):
                         run=gr.Button('开始编码查询',variant='primary',scale=3)
                         clear=gr.Button('清空',scale=1)
@@ -124,7 +130,7 @@ def build_ui():
                     with gr.Column(elem_classes=['icd-card']):
                         gr.HTML('<div class="icd-card-title"><span>03</span><strong>候选编码</strong></div><p class="icd-caption">保留候选及对应医保映射，供人工核对。</p>')
                         candidates=gr.Dataframe(datatype=['str','str','str','str','str','html','str','str','str','str','str'],label='候选临床编码及医保映射',headers=['目标','临床编码','临床名称','医保编码','医保名称','映射状态','BM25 分数','向量相似度','RRF 排名','Reranker 分数','最终排名'],interactive=False)
-                    with gr.Accordion('阶段耗时',open=False):
+                    with gr.Group(visible=False) as timing_panel:
                         with gr.Column(elem_classes=['icd-card']):
                             gr.Markdown('### 阶段耗时\nBM25 与向量召回并行，LLM 在检索后批量选码。')
                             timing_table=gr.Dataframe(label='耗时明细（毫秒）',headers=['范围','目标','阶段','耗时(ms)','占比(%)','说明'],interactive=False)
@@ -135,9 +141,10 @@ def build_ui():
                         check=gr.Button('刷新服务状态',size='sm')
                         states=gr.JSON(label='服务状态')
             gr.HTML('<footer class="icd-footer">临床编码及医保映射来自本地编码库　·　查询结果须结合原文审核</footer>')
+        show_timings.change(lambda visible: gr.update(visible=visible), [show_timings], [timing_panel], queue=False, api_name=False)
         outputs=[rows,candidates,elapsed,timing_table,analysis,detail,status_html]
         run.click(lambda: ([], [], '正在处理…', [], '', {}, status_view([])),
-                  outputs=outputs, queue=False, api_name=False).then(recommend, [text], outputs)
+                  outputs=outputs, queue=False, api_name=False).then(recommend, [text,kind,k,rerank,llm], outputs)
         clear.click(lambda: ('', [], [], '', [], '', {}, status_view([])), outputs=[text, *outputs])
         check.click(status,None,[states])
     return demo

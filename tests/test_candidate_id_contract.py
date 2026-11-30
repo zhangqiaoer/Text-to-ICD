@@ -21,8 +21,8 @@ def test_same_code_variants_reach_llm_and_conflict_is_reviewed(settings,repo):
     def handler(request):
         payload=json.loads(json.loads(request.content)['messages'][1]['content'])
         ref=next(r for r in payload['references'] if r['coding_type']=='disease')
-        candidates=[c for c in ref['candidates'] if c['clinical_name']=='唇癌']
-        assert {c['candidate_id'] for c in candidates} == {r['id'] for r in rows}
+        candidates=[c for c in payload['candidate_catalog'] if c['candidate_id'] in ref['candidate_ids'] and c['clinical_name']=='唇癌']
+        assert {c['candidate_id'] for c in candidates} == {'1', '2'}
         assert all('insurance' not in str(c) for c in candidates)
         result={'results':[{'reference_id':ref['reference_id'],'candidate_id':candidates[0]['candidate_id'],
             'input_text':'唇癌','status':'recommended',
@@ -40,12 +40,12 @@ def test_same_code_variants_reach_llm_and_conflict_is_reviewed(settings,repo):
         assert item['insurance']['mapping_status']=='conflict'
     finally: retrieval.close();llm.close()
 
-@pytest.mark.parametrize('candidate_id,code', [('missing','A'), ('id-b','A')])
+@pytest.mark.parametrize('candidate_id,code', [('missing','A'), ('2','A')])
 def test_reject_unknown_or_cross_group_candidate_id(settings,candidate_id,code):
     settings.llm.base_url='http://model/v1';settings.llm.model='test'
-    refs=[{'reference_id':'0:disease','query':'甲','coding_type':'disease','candidates':[
+    refs=[{'reference_id':'0:disease','source_text':'甲','coding_type':'disease','candidates':[
         {'id':'id-a','clinical_code':'A','clinical_name':'甲','additional_code':''}]},
-        {'reference_id':'1:disease','query':'乙','coding_type':'disease','candidates':[
+        {'reference_id':'1:disease','source_text':'乙','coding_type':'disease','candidates':[
         {'id':'id-b','clinical_code':'B','clinical_name':'乙','additional_code':''}]}]
     def handler(request):
         result={'results':[{'reference_id':'0:disease','candidate_id':candidate_id,'input_text':'甲',
@@ -61,11 +61,11 @@ def test_reject_unknown_or_cross_group_candidate_id(settings,candidate_id,code):
 def test_reject_candidate_id_code_mismatch(settings):
     from app.models.schemas import BatchDecisions
     llm=LLMService(settings.llm)
-    refs=[{'reference_id':'0:disease','query':'甲','coding_type':'disease','candidates':[
+    refs=[{'reference_id':'0:disease','source_text':'甲','coding_type':'disease','candidates':[
         {'id':'id-a','clinical_code':'A','clinical_name':'甲','additional_code':''},
         {'id':'id-b','clinical_code':'B','clinical_name':'甲','additional_code':''}]}]
     llm.structured_once=lambda *a: BatchDecisions.model_validate({'results':[{'reference_id':'0:disease',
-        'candidate_id':'id-a','input_text':'甲','code':'B','status':'recommended',
+        'candidate_id':'1','input_text':'甲','code':'B','status':'recommended',
         'reason':'测试','missing_information':[]}]})
     try:
         from pydantic import ValidationError
@@ -77,9 +77,9 @@ def test_reject_candidate_id_code_mismatch(settings):
 def test_root_array_preserves_schema_and_candidate_checks(settings, case):
     settings.llm.base_url='http://model/v1'
     settings.llm.model='test'
-    reference={'reference_id':'0:disease','query':'甲','coding_type':'disease',
+    reference={'reference_id':'0:disease','source_text':'甲','coding_type':'disease',
                'candidates':[{'id':'id-a','clinical_name':'甲'}]}
-    item={'reference_id':'0:disease','candidate_id':'id-a','input_text':'甲',
+    item={'reference_id':'0:disease','candidate_id':'1','input_text':'甲',
           'status':'recommended','reason':'匹配','missing_information':[]}
     if case == 'invalid_schema':
         item['status']='not_a_status'
@@ -95,5 +95,48 @@ def test_root_array_preserves_schema_and_candidate_checks(settings, case):
             with pytest.raises(ServiceError) as exc:
                 llm.decide_many('甲',[reference])
             assert exc.value.code == ('invalid_llm_json' if case == 'invalid_schema' else 'llm_outside_candidates')
+    finally:
+        llm.close()
+
+
+@pytest.mark.parametrize('chosen', ['shared', 'other', 'unknown'])
+def test_shared_catalog_serializes_once_and_enforces_group_membership(settings, chosen):
+    settings.llm.base_url = 'http://model/v1'
+    settings.llm.model = 'test'
+    shared = {'id': 'shared', 'clinical_name': '共享候选', 'insurance_code': 'hidden'}
+    refs = [
+        {'reference_id': '0:disease', 'source_text': '甲', 'coding_type': 'disease',
+         'candidates': [shared]},
+        {'reference_id': '1:disease', 'source_text': '乙', 'coding_type': 'disease',
+         'candidates': [shared, {'id': 'other', 'clinical_name': '另一候选'}]},
+    ]
+    calls = []
+
+    def handler(request):
+        messages = json.loads(request.content)['messages']
+        payload = json.loads(messages[1]['content'])
+        calls.append(payload)
+        assert payload['candidate_catalog'] == [
+            {'candidate_id': '1', 'clinical_name': '共享候选'},
+            {'candidate_id': '2', 'clinical_name': '另一候选'}]
+        assert [r['candidate_ids'] for r in payload['references']] == [['1'], ['1', '2']]
+        assert all(set(r) == {'reference_id', 'source_text', 'coding_type', 'candidate_ids'}
+                   for r in payload['references'])
+        assert 'candidate_catalog' in messages[0]['content']
+        assert all(field not in messages[0]['content']
+                   for field in ('旧接口', 'target_text', 'retrieval_queries', 'search_term'))
+        item = {'reference_id': '0:disease', 'candidate_id': {'shared': '1', 'other': '2', 'unknown': '99'}[chosen], 'input_text': '甲',
+                'status': 'recommended', 'reason': '匹配', 'missing_information': []}
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({'results': [item]})}}]})
+
+    llm = LLMService(settings.llm, httpx.Client(transport=httpx.MockTransport(handler)))
+    try:
+        if chosen == 'shared':
+            assert llm.decide_many('甲；乙', refs)[0].candidate_id == chosen
+        else:
+            with pytest.raises(ServiceError) as exc:
+                llm.decide_many('甲；乙', refs)
+            assert exc.value.code == 'llm_outside_candidates'
+        assert len(calls) == 1
     finally:
         llm.close()

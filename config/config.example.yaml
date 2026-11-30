@@ -55,12 +55,12 @@ milvus:
   metric_type: COSINE
 retrieval:
   keyword_top_k: 20
-  vector_top_k: 20
-  fusion_top_k: 30
-  rerank_top_k: 10
+  vector_top_k: null
+  fusion_top_k: null
+  rerank_top_k: 30
   rrf_k: 60
   minimum_reranker_score: 0.1
-  medical_text_min_vector_score: 0.65
+  medical_text_min_vector_score: 0.5
   synonyms: {}
   user_dictionary: null
 security:

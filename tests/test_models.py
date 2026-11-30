@@ -49,13 +49,13 @@ def test_json_parsing():
 @pytest.mark.parametrize('code,evidence,status',[('FAKE',['糖尿病'],'recommended'),('E11',['并发症'],'recommended'),('E11',[],'recommended')])
 def test_llm_hallucination_rejected(settings,code,evidence,status):
     s=LLMService(settings.llm)
-    s.structured_once=lambda *args:BatchDecisions(results=[BatchDecisionItem(candidate_id=('unknown' if code=='FAKE' else 'candidate-1'),reference_id='0:disease',input_text=('凭空文本' if evidence!=['糖尿病'] else '糖尿病'),status=status,reason='test',missing_information=[])])
-    with pytest.raises(ServiceError): s.decide_many('糖尿病',[{'reference_id':'0:disease','query':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':''}]}])
+    s.structured_once=lambda *args:BatchDecisions(results=[BatchDecisionItem(candidate_id=('unknown' if code=='FAKE' else '1'),reference_id='0:disease',input_text=('凭空文本' if evidence!=['糖尿病'] else '糖尿病'),status=status,reason='test',missing_information=[])])
+    with pytest.raises(ServiceError): s.decide_many('糖尿病',[{'reference_id':'0:disease','source_text':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':''}]}])
 
 def test_llm_prompt_clinical_only(settings):
     s=LLMService(settings.llm)
     def structured(system,payload,schema):
         assert 'insurance' not in str(payload) and 'secret' not in str(payload)
-        return BatchDecisions(results=[BatchDecisionItem(candidate_id='candidate-1',reference_id='0:disease',input_text='糖尿病',status='recommended',reason='原文吻合',missing_information=[])])
+        return BatchDecisions(results=[BatchDecisionItem(candidate_id='1',reference_id='0:disease',input_text='糖尿病',status='recommended',reason='原文吻合',missing_information=[])])
     s.structured_once=structured
-    assert s.decide_many('糖尿病',[{'reference_id':'0:disease','query':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':'','insurance_code':'secret','insurance':{'code':'secret'}}]}])[0].status=='recommended'
+    assert s.decide_many('糖尿病',[{'reference_id':'0:disease','source_text':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':'','insurance_code':'secret','insurance':{'code':'secret'}}]}])[0].status=='recommended'

@@ -21,9 +21,9 @@ def test_exact_plus_unmatched_item_keeps_own_candidates(settings,repo):
             return [BatchDecisionItem(reference_id=refs[0]['reference_id'],candidate_id=None,input_text='肠胃炎',status='no_match',reason='没有足够匹配',missing_information=[])]
     retrieval=Retrieval()
     out=CodingService(settings,repo,retrieval,LLM()).run(CodingRequest(text='2型糖尿病 肠胃炎',coding_type='disease'))
-    assert retrieval.calls==['肠胃炎']
+    assert retrieval.calls==['2型糖尿病 肠胃炎', '肠胃炎']
     assert len(out['results'])==2
     first,second=out['results']
     assert first['clinical']['code']=='E11.900x001' and first['match_method']=='exact_name'
-    assert second['input_text']=='肠胃炎' and second['recommendation']['status']=='need_review'
+    assert second['input_text']=='肠胃炎' and second['recommendation']['status']=='no_match'
     assert second['candidate_id'] is None and second['candidates'][0]['clinical_code']=='A00.000'

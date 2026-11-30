@@ -1,4 +1,5 @@
 """One reusable connection per API process. UI accesses it only through the API."""
+import json
 import threading
 import uuid
 from app.core.errors import ServiceError
@@ -121,11 +122,48 @@ class MilvusRepository:
             with timed('embedding',timings): vector = self.embedding.encode([query])[0]
             if len(vector)!=manifest['dimension']: raise ServiceError('vector_schema_mismatch','查询向量维度与索引不一致')
             with timed('vector_search',timings):
-                hits = client.search(collection_name=manifest['collection'],data=[vector],anns_field='embedding',
-                                     limit=top_k,output_fields=['source_record_id'], search_params={'metric_type':self.settings.milvus['metric_type']})[0]
+                collection = manifest['collection']
+                metric = self.settings.milvus['metric_type']
+
+                def search_batch(limit, expression=''):
+                    return client.search(
+                        collection_name=collection, data=[vector], anns_field='embedding',
+                        limit=limit, filter=expression, output_fields=['source_record_id'],
+                        search_params={'metric_type': metric},
+                    )[0]
+
+                if top_k is not None:
+                    hits = search_batch(top_k)
+                else:
+                    threshold = self.settings.retrieval.get('medical_text_min_vector_score')
+                    limit = min(manifest['count'], 1024)
+                    while limit:
+                        hits = search_batch(limit)
+                        if len(hits) < limit or limit == manifest['count'] or (
+                            threshold is not None and hits[-1]['distance'] <= threshold
+                        ):
+                            break
+                        if limit == 8192:
+                            # Search disjoint primary-key batches if a single Milvus
+                            # search window cannot cover every matching record.
+                            ids = [row['id'] for row in self.meta.all(kind, version)]
+                            hits = []
+                            for start in range(0, len(ids), 1024):
+                                batch = ids[start:start + 1024]
+                                hits.extend(search_batch(len(batch), 'id in ' + json.dumps(batch)))
+                            hits.sort(key=lambda row: row['distance'], reverse=metric != 'L2')
+                            break
+                        limit = min(limit * 2, 8192, manifest['count'])
+                    if not limit:
+                        hits = []
+                    if threshold is not None:
+                        hits = [hit for hit in hits if hit['distance'] > threshold]
             with timed('vector_hydration',timings):
                 ids=[h['entity']['source_record_id'] for h in hits]
-                allowed = {r['id']:r for r in self.meta.by_ids(kind,version,ids)}
+                allowed = {}
+                for start in range(0, len(ids), 1024):
+                    allowed.update((r['id'], r)
+                                   for r in self.meta.by_ids(kind, version, ids[start:start + 1024]))
                 return [{**allowed[h['entity']['source_record_id']], 'vector_score':float(h['distance'])} for h in hits if h['entity']['source_record_id'] in allowed]
 
     def status(self,kind,version):

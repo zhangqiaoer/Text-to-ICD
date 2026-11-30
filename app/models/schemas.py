@@ -33,7 +33,7 @@ class Decision(BaseModel):
     model_config = ConfigDict(extra='forbid')
     code: str | None
     candidate_id: str | None = None
-    status: Literal['recommended', 'need_review', 'no_match']
+    status: Literal['recommended', 'need_review', 'no_match', 'no_target']
     reason: str = Field(min_length=1)
     evidence: list[str]
     missing_information: list[str]
@@ -42,8 +42,8 @@ class Decision(BaseModel):
     def coherent_selection(self):
         if (self.code is None) != (self.candidate_id is None):
             raise ValueError('code and candidate_id must both be set or both be null')
-        if self.status=='no_match' and self.code is not None:
-            raise ValueError('no_match cannot contain a selected code')
+        if self.status in ('no_match', 'no_target') and self.code is not None:
+            raise ValueError('no_match/no_target cannot contain a selected code')
         return self
 
 class Target(BaseModel):
@@ -52,7 +52,6 @@ class Target(BaseModel):
     text: str = Field(min_length=1)
     coding_type: CodingType
     # Set only for smart extraction, not the rule splitter or the empty exact fallback.
-    smart: bool = False
     source_span: str | None = None
 
 class BatchDecisionItem(BaseModel):
@@ -61,7 +60,7 @@ class BatchDecisionItem(BaseModel):
     reference_id: str = Field(min_length=1, strict=True)
     candidate_id: str | None = Field(strict=True, min_length=1)
     input_text: str = Field(min_length=1)
-    status: Literal['recommended', 'need_review', 'no_match']
+    status: Literal['recommended', 'need_review', 'no_match', 'no_target']
     reason: str = Field(min_length=1, max_length=160)
     missing_information: list[str]
 
@@ -69,8 +68,8 @@ class BatchDecisionItem(BaseModel):
     def coherent_selection(self):
         if self.status == 'recommended' and self.candidate_id is None:
             raise ValueError('recommended requires candidate_id')
-        if self.status == 'no_match' and self.candidate_id is not None:
-            raise ValueError('no_match requires null candidate_id')
+        if self.status in ('no_match', 'no_target') and self.candidate_id is not None:
+            raise ValueError('no_match/no_target requires null candidate_id')
         return self
 
 class BatchDecisions(BaseModel):

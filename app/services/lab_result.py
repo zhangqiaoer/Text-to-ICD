@@ -38,30 +38,30 @@ def result_name_key(value):
     """Auxiliary whole-name lookup key; never used to alter a library record."""
     text = normalize(value)
     matches = list(_matches(text))
-    if not any(state in ('positive', 'negative') for _, _, state in matches):
-        return None
+    changed = False
     for match, test, state in reversed(matches):
         if state in ('positive', 'negative'):
-            text = text[:match.start()] + test + ('阳性' if state == 'positive' else '阴性') + text[match.end():]
+            label = test + ('阳性' if state == 'positive' else '阴性')
+        elif state == 'not_done' and re.fullmatch(r'细菌学(?:和|及|与)组织学检查', test):
+            label = '未做细菌学和组织学检查'
+        else:
+            continue
+        changed = True
+        text = text[:match.start()] + label + text[match.end():]
+    if not changed:
+        return None
     return re.sub(r'[,\s]+', '', text)
 
 
-def result_queries(*values):
-    """Generate text and symbol retrieval views only for explicit binary results."""
-    queries = {}
-    for value in filter(None, values):
-        form = normalize(value)
-        queries.setdefault(form, None)
-        matches = list(_matches(form))
-        for symbolic in (False, True):
-            variant = form
-            for match, test, state in reversed(matches):
-                if state not in ('positive', 'negative'):
-                    continue
-                label = ('(+)' if symbolic else '阳性') if state == 'positive' else ('(-)' if symbolic else '阴性')
-                variant = variant[:match.start()] + test + label + variant[match.end():]
-            queries.setdefault(variant, None)
-    return list(queries)
+def binary_result_key(value):
+    """Normalize explicit binary test results while preserving the rest of the name."""
+    text = normalize(value)
+    matches = [(match, test, state) for match, test, state in _matches(text)
+               if state in ('positive', 'negative')]
+    for match, test, state in reversed(matches):
+        label = '阳性' if state == 'positive' else '阴性'
+        text = text[:match.start()] + test + label + text[match.end():]
+    return text if matches else None
 
 
 def _states(value):

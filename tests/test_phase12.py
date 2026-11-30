@@ -16,10 +16,6 @@ from app.core.errors import ServiceError
 def test_phase12_ranges(text,expected):
  assert [t.text for t in split_targets(normalize(text),'auto')]==expected
 
-def test_known_whole_name_protected():
- text='糖尿病及高血压病'
- assert [t.text for t in split_targets(text,'disease',is_known=lambda s:s==text)]==[text]
-
 @pytest.mark.parametrize('text',['；，。','1.\n2.','(1)\n(2)'])
 def test_no_medical_target_rejected(settings,repo,text):
  class Never:

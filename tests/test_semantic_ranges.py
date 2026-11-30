@@ -21,3 +21,42 @@ from app.services.text import normalize,split_targets
 ])
 def test_conservative_target_ranges(text,expected):
  assert [t.text for t in split_targets(normalize(text),'auto')]==expected
+
+
+def test_incomplete_fragments_do_not_block_independent_targets():
+    text = normalize('糖尿病、胃、十二指肠溃疡、高血压；结核性肺炎，痰培养阳性')
+    assert [target.text for target in split_targets(text, 'auto')] == [
+        '糖尿病', '胃、十二指肠溃疡', '高血压', '结核性肺炎,痰培养阳性',
+    ]
+
+
+
+@pytest.mark.parametrize('qualifier', ['3级', 'Ⅱ 期', '二型', '4度'])
+def test_standalone_numeric_qualifier_follows_previous_target(qualifier):
+    text = normalize(f'高血压病、{qualifier}、糖尿病')
+    assert [target.text for target in split_targets(text, 'auto')] == [
+        normalize(f'高血压病、{qualifier}'), '糖尿病',
+    ]
+
+
+def test_retrieval_cleaning_keeps_raw_bulleted_evidence_and_bracket_contents():
+    raw = '• 糖尿病；● 伤寒\\[分型！；复发\\]；- 《高血压》'
+    targets = split_targets(normalize(raw), 'auto', raw)
+    assert [target.text for target in targets] == [
+        '糖尿病', r'伤寒\[分型!；复发\]'.replace('；', ';'), '高血压',
+    ]
+    assert [target.source_span for target in targets] == raw.split('；', 1)[:1] + [
+        r'● 伤寒\[分型！；复发\]', '- 《高血压》',
+    ]
+
+
+
+def test_incomplete_parts_are_recall_views_but_numeric_qualifiers_are_not():
+    from app.services.text import incomplete_recall_queries
+    text = normalize('糖尿病、胃、十二指肠溃疡、甲减、高血压、3级')
+    targets = split_targets(text, 'auto')
+    assert [target.text for target in targets] == [
+        '糖尿病', '胃、十二指肠溃疡', '甲减、高血压、3级',
+    ]
+    assert [incomplete_recall_queries(target.text) for target in targets] == [[], ['胃'], ['甲减']]
+    assert incomplete_recall_queries(normalize('高血压、Ⅱ 级')) == []

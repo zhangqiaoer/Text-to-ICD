@@ -66,7 +66,10 @@ class Settings(BaseModel):
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,59}',self.milvus.get('collection_prefix','')):
             raise ValueError('invalid collection_prefix')
         for name in ('keyword_top_k','vector_top_k','fusion_top_k','rerank_top_k','rrf_k'):
-            if not isinstance(self.retrieval.get(name),int) or not 1<=self.retrieval[name]<=10000:
+            value = self.retrieval.get(name)
+            if name in ('vector_top_k', 'fusion_top_k') and value is None:
+                continue
+            if not isinstance(value, int) or not 1 <= value <= 10000:
                 raise ValueError('invalid retrieval.'+name)
         vector_threshold=self.retrieval.get('medical_text_min_vector_score')
         if vector_threshold is not None and (not isinstance(vector_threshold,(int,float)) or not 0<=vector_threshold<=1):

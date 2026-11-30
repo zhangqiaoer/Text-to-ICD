@@ -15,9 +15,9 @@ def test_full_llm_flow_exact_insurance_and_evidence(settings,repo):
         seen.append(data)
         payload=json.loads(data['messages'][1]['content'])
         assert payload['references']
-        assert all(set(c)=={'candidate_id','clinical_name'} for r in payload['references'] for c in r['candidates'])
+        assert all(set(c)=={'candidate_id','clinical_name'} for c in payload['candidate_catalog'])
         assert 'insurance' not in json.dumps(payload)
-        chosen=next(c for r in payload['references'] for c in r['candidates'] if c['clinical_name']=='2型糖尿病')
+        chosen=next(c for c in payload['candidate_catalog'] if c['clinical_name']=='2型糖尿病')
         result={'results':[{'candidate_id':chosen['candidate_id'],'reference_id':'0:disease','input_text':'2型糖尿病','status':'recommended','reason':'原文明确诊断','missing_information':[]}]}
         return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(result)}}]})
     llm=LLMService(settings.llm,httpx.Client(transport=httpx.MockTransport(handler)))

@@ -7,7 +7,7 @@ from openpyxl import load_workbook
 
 from app.main import create_app
 from app.services.container import Services
-from app.services.lab_result import result_name_key, result_queries, result_conflicts
+from app.services.lab_result import result_name_key, result_conflicts
 from app.services.llm import LLMService
 from app.services.llm_medical_extractor import MedicalTextExtractor
 
@@ -44,7 +44,6 @@ def test_status_equivalence_is_limited_to_test_results():
     assert not result_conflicts('痰培养阳性伴痰镜检阴性', '痰镜检(-)')
     for text in ('结核性肺炎，未做痰培养', '结核性肺炎，痰培养未证实', BASE + '(++)', 'A16.1+', '未见痰培养阳性'):
         assert result_name_key(text) is None
-        assert result_queries(text) == [text.replace('，', ',')]
 
 
 
@@ -75,3 +74,29 @@ def test_keeps_original_span_and_safeguards_result_when_normalizing(settings):
         assert not result.unverified
     finally:
         llm.close()
+
+
+
+def test_unperformed_combined_tests_match_the_whole_diagnosis():
+    source = '肺结核，细菌学和组织学检查都没做'
+    standard = '肺结核，未做细菌学和组织学检查'
+    assert result_name_key(source) == result_name_key(standard)
+    assert result_name_key(source) != result_name_key('肺结核，细菌学检查阴性')
+
+
+
+def test_exact_target_matches_binary_result_spellings(settings, repo):
+    from app.services.container import Services
+
+    with repo.connection() as db:
+        db.execute("UPDATE records SET clinical_name=? WHERE clinical_code=?",
+                   ('结核性肺炎痰培养阳性', 'A00.000'))
+    services = Services(settings)
+    try:
+        exact = services.retrieval.exact_target
+        assert [row['clinical_code'] for row in exact(
+            '结核性肺炎痰培养（＋）', 'disease', 'test')] == ['A00.000']
+        assert not exact('结核性肺炎痰培养(-)', 'disease', 'test')
+        assert not exact('结核性肺炎痰培养(++)', 'disease', 'test')
+    finally:
+        services.close()

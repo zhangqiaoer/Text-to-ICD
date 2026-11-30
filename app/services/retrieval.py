@@ -1,10 +1,10 @@
-from app.services.text import normalize
-from app.services.lab_result import result_name_key
+from app.services.text import normalize, numeric_name_key, numeric_query_variants
+from app.services.lab_result import result_name_key, binary_result_key
 import contextvars
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from app.core.errors import ServiceError
 from app.core.logging import timed, timed_lock, event
 from app.repositories.metadata import digest
@@ -23,6 +23,8 @@ class KeywordIndex:
     names: dict
     code_trie: dict
     result_names: dict
+    numeric_names: dict = field(default_factory=dict)
+    binary_names: dict = field(default_factory=dict)
 
 class RetrievalService:
     def __init__(self, settings, metadata, vectors, reranker):
@@ -42,10 +44,13 @@ class RetrievalService:
             raise
 
     def tokenize(self,text):
-        text=text.lower()
+        text=numeric_name_key(text).lower()
         for src,dst in self.settings.retrieval.get('synonyms',{}).items(): text=text.replace(src.lower(),dst.lower())
         words=[w.strip() for w in self.tokenizer.cut(text) if re.search(r'[\w\u4e00-\u9fff]',w)]
         chinese=''.join(re.findall(r'[\u4e00-\u9fff]',text))
+        # Keep the number and its qualifier together even if Jieba splits them.
+        qualifiers = re.findall(r'(?<![A-Za-z0-9.\-~至])[0-7][型级期度]', text)
+        words.extend(token for token in qualifiers if token not in words)
         return words+[chinese[i:i+2] for i in range(len(chinese)-1)]
 
     def preload(self,version=None):
@@ -65,10 +70,16 @@ class RetrievalService:
                 clock={}
                 with timed('keyword_index_build',clock):
                     corpus=[self.tokenize(r['clinical_name']) for r in rows]
-                    postings,names,trie,result_names={},{},{},{}
+                    postings,names,trie,result_names,numeric_names,binary_names={},{},{},{},{},{}
                     for i,(row,tokens) in enumerate(zip(rows,corpus)):
                         for token in set(tokens): postings.setdefault(token,set()).add(i)
-                        names.setdefault(normalize(row['clinical_name']),[]).append(i)
+                        name = normalize(row['clinical_name'])
+                        names.setdefault(name,[]).append(i)
+                        numeric_key = numeric_name_key(name)
+                        numeric_names.setdefault(numeric_key,[]).append(i)
+                        binary_key = binary_result_key(numeric_key)
+                        if binary_key is not None:
+                            binary_names.setdefault(binary_key, []).append(i)
                         status_key=result_name_key(row['clinical_name']) if kind=='disease' else None
                         if status_key: result_names.setdefault(status_key,[]).append(i)
                         node=trie
@@ -76,7 +87,7 @@ class RetrievalService:
                         node.setdefault(None,[]).append(i)
                     bm25=BM25Plus(corpus,delta=0) if corpus and any(corpus) else None
                     self.cache[key]=KeywordIndex(fingerprint,tuple(rows),bm25,
-                                                 {k:frozenset(v) for k,v in postings.items()},names,trie,result_names)
+                                                 {k:frozenset(v) for k,v in postings.items()},names,trie,result_names,numeric_names,binary_names)
                     built+=1
                 event('keyword_index_ready',coding_type=kind,record_count=len(rows))
             for key in list(self.cache):
@@ -89,6 +100,12 @@ class RetrievalService:
             index=self.cache.get((kind,version))
         if index is None:return []
         positions=set(index.names.get(key,()))
+        for variant in numeric_query_variants(text):
+            positions.update(index.names.get(normalize(variant), ()))
+        positions.update(index.numeric_names.get(numeric_name_key(key),()))
+        binary_key = binary_result_key(numeric_name_key(key))
+        if binary_key is not None:
+            positions.update(index.binary_names.get(binary_key, ()))
         node=index.code_trie
         for char in key.lower():
             node=node.get(char,{})
@@ -142,7 +159,7 @@ class RetrievalService:
             if path=='keyword':
                 with timed('keyword_search',timings): rows=self.keyword(text,kind,version,self.settings.retrieval['keyword_top_k'],timings)
             else:
-                with timed('vector_retrieval',timings): rows=self.vectors.search(text,kind,version,self.settings.retrieval['vector_top_k'],timings)
+                with timed('vector_retrieval',timings): rows=self.vectors.search(text,kind,version,self.settings.retrieval.get('vector_top_k'),timings)
             return rows,timings,None
         except ServiceError as exc: return [],timings,{'code':exc.code,'message':exc.message}
         except Exception as exc:
@@ -159,7 +176,7 @@ class RetrievalService:
             timings.update(stages)
             if error: warnings.append(error)
         with timed('fusion',timings):
-            candidates=rrf({'keyword':paths[0][0],'vector':paths[1][0]},cfg['rrf_k'])[:cfg['fusion_top_k']]
+            candidates=rrf({'keyword':paths[0][0],'vector':paths[1][0]},cfg['rrf_k'])[:cfg.get('fusion_top_k')]
             for c in candidates: c['searchable_text']=clinical_text(c)
         if enable_rerank and candidates:
             try:

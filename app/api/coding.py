@@ -11,7 +11,7 @@ def execute(s,body,rid,search_only=False):
     started=time.perf_counter()
     with s.data_lock.read():
         wait_ms=(time.perf_counter()-started)*1000
-        result=s.coding.run(body,rid,search_only=search_only,unified=not search_only)
+        result=s.coding.run(body,rid,search_only=search_only)
     if body.debug:
         result['timings']['data_lock_wait_ms']=round(wait_ms,3)
         result['timings']['request_total_ms']=round((time.perf_counter()-started)*1000,3)

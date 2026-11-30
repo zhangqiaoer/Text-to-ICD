@@ -57,7 +57,7 @@ bash start_ui.sh
 
 ## 模型与配置
 
-主配置 `config/config.yaml`，模型及 Milvus 参数均直接在此文件填写，不需要配置环境变量。所有相对路径相对于项目根目录，`ICD_CONFIG` 可指向另一份 YAML。修改配置后重启 API 进程。
+将 `config/config.example.yaml` 复制为 `config/config.yaml`，填写模型及 Milvus 参数，使用环境变量提供密钥。所有相对路径相对于项目根目录，`ICD_CONFIG` 可指向另一份 YAML。修改配置后重启 API 进程。
 
 默认已填入提供的两个服务：
 
@@ -119,11 +119,11 @@ Excel 自动定位表头，读取四张中文工作表。完整库与新增跨�
 
 1. 保留原文及语义限定，规范化文本用于检索。可配置同义词和 jieba 用户词典。
 2. 检索前仅执行本地规则切分，不调用 LLM。开启 LLM 时，逗号可作为额外检索窗口，但参考组保留完整父段落和原文语境，不把检索窗口直接视为确诊目标；auto 同时收集疾病和手术参考。关闭 LLM 时保留原有规则切分及术式词类型判断。
-3. API 启动时为已有的类型/版本预建 BM25Plus（delta=0）、关键词倒排索引、名称索引及临床编码前缀树。查询仅对倒排/精确命中的文档调用 get_batch_scores，不使用 get_scores 全库评分；编码前缀树保留前导零、后缀、组合码及边界。BM25 与 Milvus Dense 通过复用线程池并行召回，按类型+版本+编码 RRF 融合。
-4. 每组融合候选前 fusion_top_k 项可调用 Reranker，前 rerank_top_k 项作为参考；全部相关参考和完整原文一次送入 LLM，一次输出所有独立疾病/手术结果。默认前 30 项精排、每组前 10 项供 LLM、每条结果展示前 top_k 项。分数只用于排序，不能解释为准确率。模型未覆盖的独立原文段落返回待审核候选，不追加选码调用。
-5. LLM 输出的 reference_id 必须属于本次参考，类型与该组一致，code 必须来自对应组实际发送的临床候选，目标与证据均需原文校验；医保字段不发送给 LLM，标准名称与医保映射由结构化库读取。提示词位于 app/prompts/coding_prompt.py 的 SYSTEM，联合选码位于 app/services/llm.py 的 decide_many。
-6. 原始全文包含否定、疑似、既往、计划或术后等限定、输入证据不足、来源冲突、映射缺失、服务降级时进入 need_review。默认规则偏保守，可在 `services/rules.py` 增补业务规则。它不是完整编码规范或医学合理性质控。
-7. 每个返回候选均附带 `insurance.code`、`insurance.name`、`insurance.mapping_status`，由该候选的类型、临床编码、来源版本在 SQLite 中精确查询，关闭 LLM 也可查看。`mapping_sources` 提供来源，`clinical_conflict` / `mapping_variants` 展示冲突；映射缺失或冲突不猜测补码。Gradio 候选表同步显示医保编码、名称及映射状态。
+3. API 启动时为已有的类型/版本预建 BM25Plus（delta=0）、关键词倒排索引、名称索引及临床编码前缀树。查询仅对倒排/精确命中的文档调用 get_batch_scores，不使用 get_scores 全库评分；编码前缀树保留前导零、后缀、组合码及边界。BM25 与 Milvus Dense 通过复用线程池并行召回，按稳定记录 ID 做 RRF 融合。
+4. 唯一且无歧义的精确查询直接映射。其他片段在 Rerank 后最多保留 30 条，疾病与手术共享名额。全文与片段候选按记录 ID 去重，疾病与手术按各自排名轮流取，最多 40 条作为独立全文池送给 LLM。每条结果展示前 top_k 项。分数只用于排序，不能解释为准确率。模型未覆盖的独立原文段落返回待审核候选，不追加选码调用。
+5. LLM 输出的 reference_id 必须属于本次参考，类型与该组一致，candidate_id 必须是对应组可选的请求内短 ID，后端还原为稳定记录 ID 并校验对应片段的原文证据；医保字段不发送给 LLM，标准名称与医保映射由结构化库读取。提示词位于 app/prompts/coding_prompt.py 的 SYSTEM，联合选码位于 app/services/llm.py 的 decide_many。
+6. 否定、疑似、既往、计划等外层状态不影响术语匹配。编码限定不明、来源冲突、映射缺失、服务降级等会触发 need_review。默认规则偏保守，可在 `services/rules.py` 增补业务规则。它不是完整编码规范或医学合理性质控。
+7. 每个返回候选均附带 `insurance.code`、`insurance.name`、`insurance.mapping_status`，由该候选的稳定记录 ID 在 SQLite 中精确查询，关闭 LLM 也可查看。`mapping_sources` 提供来源，`clinical_conflict` / `mapping_variants` 展示冲突；映射缺失或冲突不猜测补码。Gradio 候选表同步显示医保编码、名称及映射状态。
 8. 候选映射仅在组装返回结果时附加，不进入 Embedding、Reranker 或 LLM 的候选输入。LLM 仍只选择临床编码，最终结果再从数据库精确读取标准名称和医保映射。
 9. 关闭 LLM 时，普通名称输入的顶层结果仍保持待审核、`clinical: null` 和 `insurance.mapping_status: not_selected`，候选的医保映射可直接查看；显式临床编码命中时可展示最终映射，但仍标 need_review。`return_candidates: false` 可关闭候选输出。
 

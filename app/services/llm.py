@@ -63,41 +63,79 @@ class LLMService(ModelHTTP):
 
     def decide_many(self,text,references):
         if not references: raise ServiceError('empty_references','没有检索参考，不调用 LLM',422)
-        # Explicit clinical allowlist: no insurance/mapping/provenance metadata reaches the model.
-        payload_refs=[{'reference_id':r['reference_id'],'query':r['query'],'coding_type':r['coding_type'],
-                       'retrieval_queries':r.get('retrieval_queries',[r['query']]),
-                       'candidates':[{'candidate_id':c['id'], 'clinical_name':c['clinical_name']} for c in r['candidates']],
-                       **({'target_text':r['retrieval_query']} if 'retrieval_query' in r else {}),
-                       **({'search_term':r['retrieval_query'],'source_text':r['source_span']}
-                          if r.get('smart') else {})} for r in references]
-        system=SYSTEM+'\n参考组若提供 target_text，请围绕该组目标选码。全文用于理解上下文。'
-        if any(r.get('smart') for r in references):
-            system += ('\n智能编码参考组有 search_term 和 source_text，每组最多选一条。search_term 仅供查找，'
-                       '原文才是临床依据，source_text 可为空，不能拿标准化名称伪造原文。尽量返回实际原文片段；'
-                       '找不到时仍可按该组术语匹配候选，input_text 填该组 search_term，由后端标记来源待核对。'
-                       '同一检查的阳性与(+)等价、阴性与(-)等价；阳性、阴性、未做、未证实不得互换。')
-        result=self.structured_once(system,{'text':text,'references':payload_refs},BatchDecisions)
+        # The model sees clinical names and request-local IDs only.
+        payload_refs = []
+        catalog = {}
+        for reference in references:
+            candidate_ids = []
+            for row in reference['candidates']:
+                candidate_ids.append(row['id'])
+                catalog.setdefault(row['id'], {'candidate_id': row['id'], 'clinical_name': row['clinical_name']})
+            payload_refs.append({
+                'reference_id': reference['reference_id'],
+                'source_text': reference['source_text'],
+                'coding_type': reference['coding_type'],
+                'candidate_ids': candidate_ids,
+            })
+        payload = {'text': text, 'references': payload_refs, 'candidate_catalog': list(catalog.values())}
+        whole_catalog = {}
+        whole_order = {}
+        for source in references:
+            for row in source.get('whole_candidates', ()):
+                whole_order[row['id']] = row.get('whole_pool_rank', 0)
+                whole_catalog.setdefault(row['id'], {
+                    'candidate_id': row['id'], 'clinical_name': row['clinical_name'],
+                    'coding_type': row['coding_type'],
+                })
+        if whole_catalog:
+            payload['whole_text_candidates'] = sorted(
+                whole_catalog.values(), key=lambda row: whole_order[row['candidate_id']]
+            )
+            whole_ids_by_type = {}
+            for row in whole_catalog.values():
+                whole_ids_by_type.setdefault(row['coding_type'], []).append(row['candidate_id'])
+            for ref, source in zip(payload_refs, references):
+                allowed_whole = {row['id'] for row in source.get('whole_candidates', ())}
+                excluded = [cid for cid in whole_ids_by_type.get(ref['coding_type'], ())
+                            if cid not in allowed_whole]
+                if excluded:
+                    ref['excluded_whole_candidate_ids'] = excluded
+        all_candidates = [*payload['candidate_catalog'], *payload.get('whole_text_candidates', ())]
+        short_ids = {stable_id: str(i) for i, stable_id in enumerate(
+            dict.fromkeys(row['candidate_id'] for row in all_candidates), 1
+        )}
+        stable_ids_by_short_id = {short_id: stable_id for stable_id, short_id in short_ids.items()}
+        for row in all_candidates:
+            row['candidate_id'] = short_ids[row['candidate_id']]
+        for ref in payload_refs:
+            for field in ('candidate_ids', 'excluded_whole_candidate_ids'):
+                if field in ref:
+                    ref[field] = [short_ids[cid] for cid in ref[field]]
+        result=self.structured_once(SYSTEM,payload,BatchDecisions)
         allowed={r['reference_id']:r for r in references}
         seen=set()
         for item in result.results:
             reference=allowed.get(item.reference_id)
             if reference is None:
                 raise ServiceError('llm_reference_mismatch','模型返回未知参考组或编码类型不符')
-            if reference.get('smart'):
-                # Don't pass the model's rewritten label off as a quote or drop a valid
-                # candidate decision when the extraction did not locate a source span.
-                item.input_text=reference['source_span'] or ''
-            elif evidence_key(item.input_text) not in evidence_key(text) or evidence_key(item.input_text) not in evidence_key(reference['query']):
-                raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文段落的连续片段')
+            group_source = reference['source_text']
+            evidence = evidence_key(item.input_text).strip()
+            if not evidence or not group_source or evidence not in evidence_key(text) or evidence not in evidence_key(group_source):
+                raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
             if item.candidate_id is not None:
-                chosen = next((c for c in reference['candidates'] if c['id'] == item.candidate_id), None)
+                stable_id = stable_ids_by_short_id.get(item.candidate_id)
+                if stable_id is None:
+                    raise ServiceError('llm_outside_candidates','模型返回未知候选ID')
+                item.candidate_id = stable_id
+                eligible = [*reference['candidates'], *reference.get('whole_candidates', ())]
+                chosen = next((c for c in eligible if c['id'] == item.candidate_id), None)
                 if chosen is None:
                     raise ServiceError('llm_outside_candidates','模型返回的候选ID不属于对应参考组')
-                identical_names = [c for c in reference['candidates'] if c['clinical_name'] == chosen['clinical_name']]
+                identical_names = [c for c in eligible if c['clinical_name'] == chosen['clinical_name']]
                 if len({c['id'] for c in identical_names}) > 1 and item.status == 'recommended':
                     item.status = 'need_review'
                     item.reason = (item.reason + '；多个候选名称相同，需核实具体记录')[:160]
-            identity=item.reference_id if reference.get('smart') else (reference['coding_type'],item.input_text,item.candidate_id)
+            identity=(reference['coding_type'],item.input_text,item.candidate_id)
             if identity in seen: raise ServiceError('duplicate_llm_target','模型重复输出同一目标')
             seen.add(identity)
             if item.status=='recommended' and item.missing_information: item.status='need_review'

@@ -20,16 +20,16 @@ def test_multi_disease_procedure_in_one_post_after_all_retrieval(settings,repo,t
         def search(self,query,kind,*args): trace.append((query,kind));return []
     def handler(request):
         posts.append(1)
-        assert len(trace)==(4 if '；' in text else 2)
+        assert len(trace)==(6 if '；' in text else 4)
         body=json.loads(request.content)
         payload=json.loads(body['messages'][1]['content'])
         assert payload['text']==text
         assert 'insurance' not in json.dumps(payload)
         output=[]
         for name,kind,code in [('2型糖尿病','disease','E11.900x001'),('腹腔镜胆囊切除术','procedure','00.0100x001')]:
-            ref=next(r for r in payload['references'] if r['coding_type']==kind and name in r['query'])
-            assert any(c['clinical_name']==name for c in ref['candidates'])
-            output.append(decision(ref['reference_id'],name,kind,code,next(c['candidate_id'] for c in ref['candidates'] if c['clinical_name']==name)))
+            ref=next(r for r in payload['references'] if r['coding_type']==kind and name in r['source_text'])
+            assert any(c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'] for c in payload['candidate_catalog'])
+            output.append(decision(ref['reference_id'],name,kind,code,next(c['candidate_id'] for c in payload['candidate_catalog'] if c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'])))
         return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'results':output})}}]})
     llm=LLMService(settings.llm,httpx.Client(transport=httpx.MockTransport(handler)))
     retrieval=RetrievalService(settings,repo,Vector(),Reranker())
@@ -52,17 +52,21 @@ def test_llm_failure_does_not_trigger_additional_posts(settings,failure):
         if failure=='500': return httpx.Response(500)
         return httpx.Response(200,json={'choices':[{'message':{'content':'invalid json'}}]})
     llm=LLMService(settings.llm,httpx.Client(transport=httpx.MockTransport(handler)))
-    refs=[{'reference_id':'0:disease','query':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':''}]}]
+    refs=[{'reference_id':'0:disease','source_text':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11','clinical_name':'糖尿病','additional_code':''}]}]
     try:
         with pytest.raises(ServiceError): llm.decide_many('糖尿病',refs)
         assert len(posts)==1
     finally: llm.close()
 
-def test_empty_retrieval_never_calls_llm(settings,repo):
+def test_empty_retrieval_can_return_no_match(settings,repo):
     class Empty:
         def search(self,*args): return [],[],{'hybrid_recall_ms':0}
     class Never:
-        def decide_many(self,*args): raise AssertionError('LLM called before relevant retrieval')
+        def decide_many(self,text,refs):
+            from app.models.schemas import BatchDecisionItem
+            assert not any(ref['candidates'] or ref['whole_candidates'] for ref in refs)
+            return [BatchDecisionItem(reference_id=refs[0]['reference_id'], candidate_id=None,
+                input_text=text, status='no_match', reason='没有匹配候选', missing_information=[])]
     result=CodingService(settings,repo,Empty(),Never()).run(CodingRequest(text='无法匹配的文本',enable_llm=True))
     assert result['results'][0]['recommendation']['status']=='no_match'
 
@@ -74,8 +78,8 @@ def test_multiple_diseases_in_one_paragraph_and_missing_mapping(settings,repo):
         payload=json.loads(json.loads(request.content)['messages'][1]['content'])
         output=[]
         for name,code in [('2型糖尿病','E11.900x001'),('霍乱','A00.000')]:
-            ref=next(r for r in payload['references'] if any(c['clinical_name']==name for c in r['candidates']))
-            output.append(decision(ref['reference_id'],name,'disease',code,next(c['candidate_id'] for c in ref['candidates'] if c['clinical_name']==name)))
+            ref=next(r for r in payload['references'] if any(c['clinical_name']==name and c['candidate_id'] in r['candidate_ids'] for c in payload['candidate_catalog']))
+            output.append(decision(ref['reference_id'],name,'disease',code,next(c['candidate_id'] for c in payload['candidate_catalog'] if c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'])))
         return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'results':output})}}]})
     class Vector:
         def search(self,*args): return []
@@ -113,7 +117,7 @@ def test_joint_output_rejects_cross_reference_insurance_and_fabricated_evidence(
     item=decision('0:disease','糖尿病','disease','E11.900x001');item.update(change)
     llm=LLMService(settings.llm)
     llm.structured_once=lambda *args:BatchDecisions.model_validate({'results':[item]})
-    refs=[{'reference_id':'0:disease','query':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11.900x001','clinical_name':'糖尿病','additional_code':'','insurance_code':'E11.900'}]}]
+    refs=[{'reference_id':'0:disease','source_text':'糖尿病','coding_type':'disease','candidates':[{'id':'candidate-1','clinical_code':'E11.900x001','clinical_name':'糖尿病','additional_code':'','insurance_code':'E11.900'}]}]
     try:
         with pytest.raises(ServiceError): llm.decide_many('糖尿病',refs)
     finally: llm.close()

@@ -4,41 +4,113 @@ import re
 from app.core.errors import ServiceError
 from app.core.logging import timed,event
 from app.models.schemas import Decision, Target
-from app.services.text import normalize,split_targets,relation_queries,evidence_span
-from app.services.lab_result import result_queries, result_conflicts
-from app.services.mapping import resolve_mapping,resolve_candidate_mapping
+from app.services.text import normalize,split_targets,relation_queries,evidence_span,numeric_query_variants,evidence_key,clean_retrieval_text,candidate_ranges,incomplete_recall_queries
+from app.services.lab_result import result_conflicts
+from app.services.mapping import resolve_candidate_mapping
 from app.services.rules import review_reasons
+
+MAX_LLM_WHOLE_CANDIDATES = 40
+
+def _unique_round_robin(batches):
+    """Keep the first record ID in round-robin rank order."""
+    rows = {}
+    for rank in range(max(map(len, batches), default=0)):
+        for batch in batches:
+            if rank < len(batch):
+                row = batch[rank]
+                rows.setdefault(row['id'], row)
+    return list(rows.values())
+
+
+def _allocate_candidates(groups, whole_recall, exact_ids, reference_limit):
+    """Keep the highest ranked local records per fragment and all whole-only records."""
+    open_groups_by_target = {}
+    for group in groups.values():
+        if group.get('match_method'):
+            continue
+        rows = [row for row in group['candidates']
+                if row['id'] not in exact_ids or 'exact' in row['retrieval_origins']]
+        group['candidates'] = rows
+        open_groups_by_target.setdefault(group['query_index'], []).append(group)
+
+    for same_target in open_groups_by_target.values():
+        # The limit belongs to the fragment, including both types in auto mode.
+        ranked = _unique_round_robin([group['candidates'] for group in same_target])
+        ranked.sort(key=lambda row: 'exact' not in row['retrieval_origins'])
+        retained_ids = {row['id'] for row in ranked[:reference_limit]}
+        for group in same_target:
+            local = [row for row in group['candidates'] if row['id'] in retained_ids]
+            group['candidates'] = [dict(row, final_rank=rank) for rank, row in enumerate(local, 1)]
+
+    local_ids = {row['id'] for group in groups.values() for row in group['candidates']}
+    whole_pool = _unique_round_robin([
+        [dict(row, coding_type=kind, retrieval_origins=['whole_text'])
+         for row in rows if row['id'] not in local_ids]
+        for kind, rows in whole_recall.items()
+    ])
+    return len(local_ids) + len(whole_pool), whole_pool
+
+
+def _whole_candidates_for_group(group, whole_pool):
+    basis = group.get('source_span') or group['retrieval_query']
+    check_results = group.get('check_lab_results')
+    return [row for row in whole_pool if row['coding_type'] == group['coding_type']
+            and (not check_results or not result_conflicts(basis, row['clinical_name']))]
+
 
 class CodingService:
     def __init__(self,settings,metadata,retrieval,llm):
         self.settings,self.meta,self.retrieval,self.llm=settings,metadata,retrieval,llm
 
-    def run(self,request,request_id=None,search_only=False,targets_override=None,unified=False):
+    def run(self,request,request_id=None,search_only=False):
         started=time.perf_counter()
         timings,warnings={},[]
         version=request.source_version or self.settings.data['source_version']
-        use_llm=request.enable_llm and not search_only
+        recommend = not search_only
+        use_llm = request.enable_llm and recommend
         whole_exact_id = None
+        exact_debug = {}
+
+        def lookup_exact(query, kind):
+            variants = numeric_query_variants(query)
+            if variants and request.debug:
+                exact_debug[query, kind] = {
+                    'query': query, 'coding_type': kind, 'variants': variants,
+                }
+            lookup = getattr(self.retrieval, 'exact_target', None)
+            if lookup:
+                return lookup(query, kind, version)
+            key = normalize(query)
+            return [r for r in self.meta.all(kind, version)
+                    if normalize(r['clinical_code']).lower() == key.lower()
+                    or normalize(r['clinical_name']) == key]
+
         with timed('text_processing',timings):
             text=normalize(request.text)
             if not text: raise ServiceError('empty_text','输入不可为空白',422)
             # Local deterministic segmentation only. No model is invoked before retrieval.
-            indexes=getattr(self.retrieval,'cache',{})
             kinds=('disease','procedure') if request.coding_type=='auto' else (request.coding_type,)
-            dictionaries=[indexes[(k,version)].names for k in kinds if (k,version) in indexes]
-            is_known=lambda name:any(normalize(name) in d for d in dictionaries)
-            targets=split_targets(text,request.coding_type,is_known=is_known) if targets_override is None else targets_override
-            if unified:
-                whole = re.sub(r'[。!?]+$', '', text).rstrip()
+            targets=split_targets(text,request.coding_type,request.text)
+            if recommend:
+                strong_parts = candidate_ranges(text)
+                # Keep the full-text query's section separators. Clean each strong
+                # fragment after the boundaries have been determined.
+                full_query = text
+                cleaned_parts = [clean_retrieval_text(part) for part in strong_parts]
+                if any(clean != part for clean, part in zip(cleaned_parts, strong_parts)):
+                    full_query = '\n'.join(part for part in cleaned_parts if part)
+                whole_source = strong_parts[0] if len(strong_parts) == 1 else text
+                whole_query = cleaned_parts[0] if len(strong_parts) == 1 else full_query
+                whole = re.sub(r'[。!?]+$', '', whole_query).rstrip()
+
                 whole_hits = [row for kind in kinds
-                              for row in self.retrieval.exact_target(whole, kind, version)] if whole else []
-                if whole_hits:
-                    matched_kinds = dict.fromkeys(row['coding_type'] for row in whole_hits)
-                    targets = [Target(text=whole, coding_type=kind) for kind in matched_kinds]
+                              for row in lookup_exact(whole, kind)] if whole else []
                 if len(whole_hits) == 1:
                     row = whole_hits[0]
                     if len(self.meta.exact(row['coding_type'], row['clinical_code'], version)) == 1:
                         whole_exact_id = row['id']
+                        targets = [Target(text=whole, coding_type=row['coding_type'],
+                                          source_span=evidence_span(request.text, whole_source))]
                 unique = {(normalize(t.text), t.coding_type): t for t in targets}
                 targets = list(unique.values())
             if not targets or not any(re.search(r'[A-Za-z0-9\u4e00-\u9fff]',t.text) for t in targets):
@@ -49,17 +121,32 @@ class CodingService:
         exact_work=[]
         retrieval_piece_count=0
         with timed('retrieval_total',timings):
+            indexes = getattr(self.retrieval, 'cache', {})
+            dictionaries = [indexes[k, version].names for k in kinds if (k, version) in indexes]
+
+            def is_known_for_recall(value):
+                return any(normalize(value) in names for names in dictionaries)
+
+            threshold = (self.settings.retrieval.get('medical_text_min_vector_score')
+                         if recommend else None)
             whole_recall = {}
-            if unified and whole_exact_id is None:
+            whole_eligible = {}
+            if recommend and whole_exact_id is None:
                 for kind in kinds:
-                    rows, issues, _ = self.retrieval.search(text, kind, version, request.enable_rerank)
+                    rows, issues, _ = self.retrieval.search(full_query, kind, version, request.enable_rerank)
                     whole_recall[kind] = rows
+                    whole_eligible[kind] = _unique_round_robin([[
+                        row for row in rows if threshold is None or row.get('vector_score') is None
+                        or row['vector_score'] >= threshold
+                    ]])
                     warnings.extend({**issue, 'scope': 'whole_text', 'coding_type': kind} for issue in issues)
             for i,target in enumerate(targets):
-                pieces=relation_queries(target.text,is_known) if targets_override is None else [target.text]
+                pieces=relation_queries(target.text, is_known_for_recall)
+                if recommend:
+                    pieces = list(dict.fromkeys([*pieces, *incomplete_recall_queries(target.text)]))
                 equivalent=[]
-                if target.smart:
-                    pieces=result_queries(target.text,target.source_span)
+                check_lab_results = recommend and target.coding_type == 'disease'
+                if check_lab_results:
                     equivalent_by_id={}
                     lookup=getattr(self.retrieval,'equivalent_result_names',None)
                     if lookup:
@@ -68,25 +155,15 @@ class CodingService:
                                 equivalent_by_id.setdefault(row['id'],row)
                     equivalent=list(equivalent_by_id.values())
                 # Only whole-target exact hits bypass retrieval, never substring matches.
-                kinds_to_check=('disease','procedure') if targets_override is None and request.coding_type=='auto' else (target.coding_type,)
-                exact_rows=[]
-                for exact_kind in kinds_to_check:
-                    if hasattr(self.retrieval,'exact_target'):
-                        exact_rows.extend(self.retrieval.exact_target(target.text,exact_kind,version))
-                    else:
-                        exact_rows.extend(r for r in self.meta.all(exact_kind,version)
-                                          if normalize(r['clinical_code']).lower()==normalize(target.text).lower()
-                                          or normalize(r['clinical_name'])==normalize(target.text))
-                # A model rewrite is only a query, not an automatic exact recommendation.
-                # With recognized result variants, consider all equivalent records first.
-                literal=not target.smart or (target.source_span and normalize(target.source_span)==normalize(target.text))
-                if (not search_only and literal and (len(pieces)==1 or unified) and len(exact_rows)==1
+                kinds_to_check=('disease','procedure') if request.coding_type=='auto' else (target.coding_type,)
+                exact_rows = [row for kind in kinds_to_check for row in lookup_exact(target.text, kind)]
+                if (recommend and len(exact_rows)==1
                         and not any(row['id']!=exact_rows[0]['id'] for row in equivalent)):
                     exact_row=exact_rows[0]
                     variants=self.meta.exact(exact_row['coding_type'],exact_row['clinical_code'],version)
                     if len(variants)==1:
                         rid=f'{i}:{exact_row["coding_type"]}'
-                        group={'reference_id':rid,'query_index':i,'query':target.scope_text or target.text,'retrieval_query':target.text,
+                        group={'reference_id':rid,'query_index':i,'source_span':target.source_span,'query':target.scope_text or target.text,'retrieval_query':target.text,
                                'coding_type':exact_row['coding_type'],'candidates':[dict(exact_row, retrieval_origins=['exact'] + (['whole_text'] if any(r['id']==exact_row['id'] for r in whole_recall.get(exact_row['coding_type'],[])) else []))],'warnings':[], 'timings':{},
                                'match_method':'exact_code' if normalize(target.text).lower()==normalize(exact_row['clinical_code']).lower() else 'exact_name'}
                         groups[rid]=group
@@ -95,102 +172,112 @@ class CodingService:
                         exact_work.append((group,target.text,decision))
                         continue
                 # A mixed paragraph can contain diseases and procedures; do not discard either reference type.
-                kinds=('disease','procedure') if targets_override is None and use_llm and request.coding_type=='auto' else (target.coding_type,)
+                kinds=('disease','procedure') if use_llm and request.coding_type=='auto' else (target.coding_type,)
                 # These are retrieval windows, not confirmed diagnoses. Preserve the full
                 # parent scope for LLM evidence, including qualifiers spanning a comma.
-                retrieval_piece_count+=1 if target.smart else len(pieces)
+                retrieval_piece_count+=len(pieces)
                 if retrieval_piece_count>maximum: raise ServiceError('too_many_targets','检索片段超过数量限制，请减少单次输入',422)
                 for kind in kinds:
                     start=time.perf_counter()
                     # Auxiliary exact-equivalence index keeps both spellings visible even
                     # when BM25 drops +/- or a backend is unavailable.
                     batches=[];errors=[];stages={}
-                    preferred={row['id']:row for row in equivalent}
+                    preferred={row['id']:row for row in equivalent if row['coding_type'] == kind}
                     for row in exact_rows:
                         if row['coding_type'] == kind:
                             preferred.setdefault(row['id'], row)
                     for piece in pieces:
-                        if unified and piece == text:
+                        if recommend and piece == full_query:
                             batch,issues,clock=whole_recall[kind],[],{}
                         else:
                             batch,issues,clock=self.retrieval.search(piece,kind,version,request.enable_rerank)
                         batches.append(batch);errors.extend(issues)
                         for key,value in clock.items():stages[key]=stages.get(key,0)+value
-                    if unified and text not in pieces:
-                        batches.append(whole_recall[kind])
-                    # Round-robin preserves candidates from every retrieval view.
-                    candidates=[];seen_ids=set()
-                    for rank in range(max((len(batch) for batch in batches),default=0)):
-                        for batch in batches:
-                            if rank<len(batch) and batch[rank]['id'] not in seen_ids:
-                                seen_ids.add(batch[rank]['id']);candidates.append(dict(batch[rank]))
-                    candidates.extend(row.copy() for key,row in preferred.items() if key not in seen_ids)
-                    candidates.sort(key=lambda row: row['id'] not in preferred)
-                    if unified:
-                        for row in candidates:
-                            cid=row['id']
-                            row['retrieval_origins']=[origin for origin, present in (
-                                ('exact', cid in preferred),
-                                ('target', any(any(c['id']==cid for c in batch) for batch in batches[:len(pieces)])),
-                                ('whole_text', any(c['id']==cid for c in whole_recall[kind]))
-                            ) if present]
-                    if target.smart:
-                        basis=target.source_span or target.text
-                        candidates=[c for c in candidates if not result_conflicts(basis,c['clinical_name'])]
-                        priority={key:i for i,key in enumerate(preferred)}
-                        candidates.sort(key=lambda c:priority.get(c['id'],len(priority)))
-                    for rank,candidate in enumerate(candidates,1):candidate['final_rank']=rank
-                    # Gate ordinary medical-text candidates before LLM coding.
-                    if targets_override is None and not search_only:
-                        threshold=self.settings.retrieval.get('medical_text_min_vector_score')
-                        if threshold is not None:
-                            before=len(candidates)
-                            scored=[c for c in candidates if c.get('vector_score') is not None]
-                            candidates=[c for c in candidates if c['id'] in preferred or c.get('vector_score') is None or c['vector_score'] >= threshold]
-                            if scored and not any(c.get('vector_score', 0) >= threshold for c in scored):
-                                issue={'code':'low_vector_similarity','message':f'最高向量相似度低于阈值 {threshold:.2f}，不进入 LLM 编码'}
-                                errors.append(issue)
-                                warnings.append(issue)
+                    basis = target.source_span or target.text
+                    vector_scores = []
 
-                            for rank,candidate in enumerate(candidates,1):candidate['final_rank']=rank
+                    def filter_recall(rows):
+                        kept = []
+                        for row in rows:
+                            if check_lab_results and kind == 'disease' and result_conflicts(basis, row['clinical_name']):
+                                continue
+                            score = row.get('vector_score')
+                            if threshold is not None and score is not None:
+                                vector_scores.append(score)
+                                if score < threshold and row['id'] not in preferred:
+                                    continue
+                            kept.append(row)
+                        return kept
+
+                    # Keep the target's own eligible candidates separate from the
+                    # whole-text pool, even when both reused the same search call.
+                    recall = (_unique_round_robin([filter_recall(batch) for batch in batches])
+                              if recommend else filter_recall(_unique_round_robin(batches)))
+                    seen_ids = {row['id'] for row in recall}
+                    candidates = [dict(row) for row in recall]
+                    candidates.extend(dict(row) for row in filter_recall(
+                        row for key, row in preferred.items() if key not in seen_ids))
+                    candidates.sort(key=lambda row: row['id'] not in preferred)
+                    if recommend:
+                        for row in candidates:
+                            cid = row['id']
+                            row['retrieval_origins'] = (['exact'] if cid in preferred else []) + (
+                                ['target'] if cid in seen_ids else [])
+                    if vector_scores and max(vector_scores) < threshold:
+                        issue = {'code':'low_vector_similarity',
+                                 'message':f'最高向量相似度低于阈值 {threshold:.2f}，低分候选已过滤'}
+                        errors.append(issue)
+                        warnings.append(issue)
+                    for rank, candidate in enumerate(candidates, 1):
+                        candidate['final_rank'] = rank
                     stages['retrieval_total_ms']=round((time.perf_counter()-start)*1000,3)
                     stages['retrieval_other_ms']=round(max(0,stages['retrieval_total_ms']-sum(stages.get(k,0) for k in ('hybrid_recall_ms','fusion_ms','reranker_ms'))),3)
                     rid=f'{i}:{kind}'
-                    groups[rid]={'reference_id':rid,'query_index':i,'query':target.scope_text or target.text,
+                    groups[rid]={'reference_id':rid,'query_index':i,'source_span':target.source_span,'query':target.scope_text or target.text,
                                  'retrieval_query':target.text,'retrieval_queries':pieces,'coding_type':kind,
                                  'candidates':candidates,'warnings':errors,'timings':stages}
-                    if target.smart:
-                        groups[rid].update(smart=True, source_span=target.source_span,
+                    if check_lab_results and kind == 'disease':
+                        groups[rid].update(check_lab_results=True,
                                            equivalent_ids={row['id'] for row in equivalent},
                                            equivalent_codes={row['clinical_code'] for row in equivalent})
-        if unified:
+        candidate_pool_count = None
+        whole_pool = []
+        reference_limit = self.settings.retrieval['rerank_top_k']
+        if recommend:
             exact_ids = {decision.candidate_id for _, _, decision in exact_work}
-            for group in groups.values():
-                if group.get('match_method'):
-                    continue
-                group['candidates'] = [row for row in group['candidates']
-                                       if row['id'] not in exact_ids or 'exact' in row.get('retrieval_origins', ())]
-                for rank, row in enumerate(group['candidates'], 1):
-                    row['final_rank'] = rank
-        references=[{**g,'candidates':g['candidates'][:self.settings.retrieval['rerank_top_k']]}
-                    for g in groups.values() if g['candidates'] and not g.get('match_method')]
+            candidate_pool_count, whole_pool = _allocate_candidates(
+                groups, whole_eligible, exact_ids, reference_limit)
+        references = [{**g, 'candidates':g['candidates'][:reference_limit],
+                       'whole_candidates': _whole_candidates_for_group(g, whole_pool),
+                       'source_text':g.get('source_span') or evidence_span(request.text, g['retrieval_query'])}
+                      for g in groups.values() if use_llm and not g.get('match_method')]
+        llm_whole_pool = []
+        if use_llm and references:
+            eligible_ids = {row['id'] for ref in references for row in ref['whole_candidates']}
+            llm_whole_pool = [row for row in whole_pool if row['id'] in eligible_ids][:MAX_LLM_WHOLE_CANDIDATES]
+            whole_rank = {row['id']: rank for rank, row in enumerate(llm_whole_pool, 1)}
+            for ref in references:
+                ref['whole_candidates'] = [
+                    dict(row, whole_pool_rank=whole_rank[row['id']])
+                    for row in ref['whole_candidates'] if row['id'] in whole_rank
+                ]
+        offered = {r['reference_id']: {c['id']: c for c in [*r['candidates'], *r['whole_candidates']]} for r in references}
         work=list(exact_work)
         llm_completed=False
         if use_llm and references:
             try:
                 with timed('llm',timings): decisions=self.llm.decide_many(request.text,references)
                 for decision in decisions:
-                    if decision.reference_id not in groups: raise ServiceError('llm_reference_mismatch','模型参考组不合法')
+                    if decision.reference_id not in offered: raise ServiceError('llm_reference_mismatch','模型参考组不合法')
                     group=groups[decision.reference_id]
-                    chosen=next((c for c in group['candidates'][:self.settings.retrieval['rerank_top_k']]
-                                 if c['id']==decision.candidate_id), None) if decision.candidate_id else None
+                    chosen=offered[decision.reference_id].get(decision.candidate_id)
                     if decision.candidate_id and chosen is None:
                         raise ServiceError('llm_outside_candidates','候选ID不属于对应参考组')
-                    if decision.status=='no_match' and group['candidates']:
-                        decision.status='need_review'
-                        decision.reason=(decision.reason+'；模型未选中候选，保留检索结果供人工审核')[:160]
-                    source_text = evidence_span(request.text, group['retrieval_query']) if unified else None
-                    evidence = [source_text or decision.input_text] if source_text or decision.input_text else []
+                    source_text = group.get('source_span') or evidence_span(request.text, group['retrieval_query'])
+                    quote = evidence_key(decision.input_text).strip()
+                    if not quote or not source_text or quote not in evidence_key(source_text) or quote not in evidence_key(request.text):
+                        raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
+                    evidence = [decision.input_text] if decision.input_text else []
                     internal=Decision(code=chosen['clinical_code'] if chosen else None,
                                       candidate_id=decision.candidate_id, status=decision.status,
                                       reason=decision.reason, evidence=evidence,
@@ -201,6 +288,25 @@ class CodingService:
             except ServiceError as exc:
                 warnings.append({'code':exc.code,'message':exc.message})
                 work=list(exact_work)
+        if recommend:
+            substantive = {g['query_index'] for g, _, d in work if d.status != 'no_target'}
+            selected_evidence = {(g['query_index'], evidence_key(d.evidence[0]).strip())
+                                 for g, _, d in work if d.candidate_id and d.evidence}
+            abstentions = set()
+            filtered = []
+            for entry in work:
+                group, _, decision = entry
+                index = group['query_index']
+                if decision.status == 'no_match' and decision.evidence and (
+                    index, evidence_key(decision.evidence[0]).strip()
+                ) in selected_evidence:
+                    continue
+                if decision.status == 'no_target':
+                    if index in substantive or index in abstentions:
+                        continue
+                    abstentions.add(index)
+                filtered.append(entry)
+            work = filtered
         covered={group['query_index'] for group,_,_ in work}
         for i,target in enumerate(targets):
             if i in covered: continue
@@ -226,15 +332,16 @@ class CodingService:
                 stages={}
                 selected=None
                 candidates=group['candidates']
-                pool=candidates[:self.settings.retrieval['rerank_top_k']]
-                if len(group.get('equivalent_codes',()))>1 and (
+                pool = (offered.get(group['reference_id'], {}) if llm_completed else {})
+                if decision.status not in ('no_target', 'no_match') and len(group.get('equivalent_codes',()))>1 and (
                         decision.candidate_id is None or decision.candidate_id in group['equivalent_ids']):
                     decision=Decision(code=None,status='need_review',
                                       reason='检查结果写法等价，但对应多个编码，需人工核对',
                                       evidence=decision.evidence,missing_information=decision.missing_information)
                 if decision.code:
-                    chosen=next((c for c in pool if c['id']==decision.candidate_id and c['clinical_code']==decision.code), None)
-                    if chosen is None:
+                    chosen = pool.get(decision.candidate_id) or next(
+                        (c for c in candidates[:reference_limit] if c['id'] == decision.candidate_id), None)
+                    if chosen is None or chosen['clinical_code'] != decision.code:
                         raise ServiceError('llm_outside_candidates','选择的候选ID及编码不属于对应检索候选')
                     with timed('mapping',stages): selected=resolve_candidate_mapping(self.meta,decision.candidate_id,group['coding_type'],version)
                     threshold=self.settings.retrieval.get('minimum_reranker_score')
@@ -243,7 +350,7 @@ class CodingService:
                     if selected['clinical'] is None or selected['conflict'] or selected.get('requires_review') or selected['insurance']['mapping_status']!='mapped': decision.status='need_review'
                     for review_reason in selected.get('review_reasons',[]):
                         decision.reason+='；'+review_reason
-                    for reason in review_reasons(request.text if targets_override is not None else group['query'],selected):
+                    for reason in review_reasons(group['query'],selected):
                         decision.status='need_review';decision.reason+='；'+reason
                 if (warnings or group['warnings']) and decision.status=='recommended': decision.status='need_review'
                 result={'candidate_id':decision.candidate_id,'input_text':input_text,'coding_type':group['coding_type'],'source_version':version,
@@ -255,11 +362,16 @@ class CodingService:
                         'recommendation':{'rank':1,**{k:v for k,v in decision.model_dump().items() if k in Decision.model_fields}},
                         'sources':selected['sources'] if selected else [],
                         'variants':selected.get('variants',[]) if selected else [],'warnings':group['warnings']}
-                if unified:
-                    source_text = evidence_span(request.text, group['retrieval_query'])
+                if recommend:
+                    source_text = (group.get('source_span') or evidence_span(request.text, group['retrieval_query']))
                     result.update(source_text=source_text, search_term=group['retrieval_query'])
                     result['input_text'] = source_text or group['retrieval_query']
-                if request.return_candidates:
+                if selected and chosen.get('retrieval_origins') == ['whole_text']:
+                    result['selection_source'] = 'whole_text'
+                if decision.status == 'no_target':
+                    if request.debug:
+                        result['debug_candidates'] = [self.public_candidate(c, True) for c in candidates[:request.top_k]]
+                elif request.return_candidates:
                     with timed('candidate_mapping',stages): result['candidates']=[self.public_candidate(c,request.debug) for c in candidates[:request.top_k]]
                 stages['target_total_ms']=round((time.perf_counter()-start)*1000,3)
                 stages['target_other_ms']=round(max(0,stages['target_total_ms']-stages.get('mapping_ms',0)-stages.get('candidate_mapping_ms',0)),3)
@@ -273,6 +385,13 @@ class CodingService:
         response={'request_id':request_id or str(uuid.uuid4()),'status':'degraded' if errors else 'success',
                   'results':results,'data_version':version,'processing_time_ms':duration,'warnings':warnings}
         if request.debug:
+            response['numeric_exact_queries']=list(exact_debug.values())
+            if recommend:
+                response['candidate_pool_count']=candidate_pool_count
+                response['llm_whole_candidate_count'] = len(llm_whole_pool)
+                response['whole_text_candidates'] = [
+                    {key: row[key] for key in ('id', 'clinical_name', 'coding_type')} for row in whole_pool
+                ]
             response['timings']=timings
             response['retrievals']=[{k:g[k] for k in ('reference_id','query','retrieval_query','coding_type','timings','warnings')} for g in groups.values()]
         return response

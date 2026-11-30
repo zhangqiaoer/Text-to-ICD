@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from itertools import islice, product
 from app.models.schemas import Target
 
 CONTEXT = re.compile(r'否认|未见|排除|无.{0,4}(?:病|癌|术|症)|疑似|考虑|待排|可能|既往|病史|术后|未行|拟行|计划|不伴')
@@ -8,6 +9,59 @@ CONTEXT = re.compile(r'否认|未见|排除|无.{0,4}(?:病|癌|术|症)|疑似|
 def normalize(text):
     text=unicodedata.normalize('NFKC',text).replace('\r\n','\n').replace('\r','\n')
     return re.sub(r'[ \t\u3000]+',' ',text).strip()
+
+
+# Observed classification numbers span 0–VII. NFKC folds Roman glyphs to ASCII.
+_NUMBER_VARIANTS = (
+    ('0', '零', '〇'),
+    ('1', '一', 'I', '壹'),
+    ('2', '二', '两', 'II', '贰'),
+    ('3', '三', 'III', '叁'),
+    ('4', '四', 'IV'),
+    ('5', '五', 'V'),
+    ('6', '六', 'VI'),
+    ('7', '七', 'VII'),
+)
+_NUMBER_KEYS = {alias: forms[0] for forms in _NUMBER_VARIANTS for alias in forms}
+_NUMBER_TOKEN = re.compile(
+    r'(?<![A-Za-z0-9.\-~至零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾])('
+    + '|'.join(sorted(_NUMBER_KEYS, key=lambda alias: (-len(alias), alias)))
+    + r')[ \t]*(?=[型级期度])'
+)
+
+
+def numeric_name_key(text):
+    return _NUMBER_TOKEN.sub(lambda match: _NUMBER_KEYS[match[1]], normalize(text))
+
+
+def numeric_query_variants(text):
+    """Generate explicit spellings for supported classification numbers."""
+    normalized = normalize(text)
+    matches = list(_NUMBER_TOKEN.finditer(normalized))
+    if not matches:
+        return []
+    values = [int(_NUMBER_KEYS[match[1]]) for match in matches]
+
+    def render(replacements):
+        parts = []
+        start = 0
+        for match, replacement in zip(matches, replacements):
+            parts.extend((normalized[start:match.start()], replacement))
+            start = match.end()
+        parts.append(normalized[start:])
+        return ''.join(parts)
+
+    chinese = '零一二三四五六七'
+    roman = ('0', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII')
+    glyphs = '0ⅠⅡⅢⅣⅤⅥⅦ'
+    outputs = {}
+    for style in ('01234567', chinese, glyphs, roman):
+        outputs[render(style[value] for value in values)] = None
+    choices = [tuple(dict.fromkeys((*_NUMBER_VARIANTS[value], glyphs[value]))) for value in values]
+    # The equivalence index covers combinations beyond the explicit query budget.
+    for combination in islice(product(*choices), 64):
+        outputs[render(combination)] = None
+    return list(outputs)
 
 
 # Markdown escape backslashes before punctuation (e.g. \[) are not term characters.
@@ -47,89 +101,186 @@ def evidence_span(text, term):
     return text[index[match.start()]:index[match.end() - 1] + 1]
 
 
+_BRACKETS = dict(zip('(（[［【{', ')）]］】}'))
+_JOINING_SYMBOLS = frozenset("-－+＋/／\\")
+
+
+def _bracket_mask(text):
+    """Mask bracket spans without changing offsets into the original text."""
+    stack = []
+    result = []
+    for char in text:
+        if char in _BRACKETS:
+            stack.append(_BRACKETS[char])
+            result.append('\0')
+        elif stack:
+            result.append('\0')
+            if char == stack[-1]:
+                stack.pop()
+        else:
+            result.append(char)
+    return ''.join(result)
+
+
 def _outside_parts(text, separators, whitespace=False):
-    """Return possible ranges; punctuation inside brackets is always retained."""
-    matching={')':'(', '）':'（', ']':'[', '】':'【', '}':'{'}
-    opens=set(matching.values());stack=[];parts=[];start=0
-    for i,char in enumerate(text):
-        if char in opens: stack.append(char)
-        elif char in matching:
-            if stack and stack[-1]==matching[char]:stack.pop()
-        elif not stack and (char in separators or (whitespace and char.isspace())):
-            if text[start:i].strip():parts.append(text[start:i].strip())
-            start=i+1
-    if text[start:].strip():parts.append(text[start:].strip())
+    parts = []
+    start = 0
+    mask = _bracket_mask(text)
+    number_spaces = {i for match in _NUMBER_TOKEN.finditer(mask)
+                     for i in range(match.end(1), match.end())} if whitespace else set()
+    for i, char in enumerate(mask):
+        if i in number_spaces:
+            continue
+        if whitespace and char.isspace():
+            left, right = text[:i].rstrip(), text[i+1:].lstrip()
+            if (left and left[-1] in _JOINING_SYMBOLS) or (right and right[0] in _JOINING_SYMBOLS):
+                continue
+        if char in separators or (whitespace and char.isspace()):
+            if text[start:i].strip():
+                parts.append(text[start:i].strip())
+            start = i + 1
+    if text[start:].strip():
+        parts.append(text[start:].strip())
     return parts
 
 
 def candidate_ranges(text):
-    # Numbering is recognized outside brackets; decimal codes such as 51.2300
-    # and I10.x09 must not be treated as list markers.
-    outside=set();depth=0
-    for i,c in enumerate(text):
-        if c in '(（[【{':depth+=1
-        elif c in ')）]】}':depth=max(0,depth-1)
-        elif depth==0:outside.add(i)
+    mask = _bracket_mask(text)
     # List markers may follow Chinese/ASCII punctuation, not only whitespace.
     # Keep decimal measurements/codes such as 1.5cm and 51.2300 intact.
-    marked=re.sub(r'(^|[\s；;。])(?:\d+[.．](?!\d)|\d+[、)]|[一二三四五六七八九十]+[、)]|\(\d+\))[ \t\u3000]*',
-                  lambda m:'\n' if m.start()==0 or m[1] else m[1]+'\n',text)
+    def replace_marker(match):
+        prefix = match[1]
+        if prefix and mask[match.start()] == '\0':
+            return match[0]
+        return prefix + '\n'
+
+    marked = re.sub(r'(^|[\s；;。])(?:\d+[.．](?!\d)|\d+[、)]|[一二三四五六七八九十]+[、)]|\(\d+\))[ \t\u3000]*',
+                    replace_marker, text)
     return _outside_parts(marked, '\n;；。')
+
+
+_LIBRARY_PUNCTUATION = frozenset("，、,()（）[]［］-－+＋/\\\\'“”%~.;；·:<>?")
+_LIST_MARKER = re.compile(r'^(?:(?:[•●○◦▪▫‣⁃∙■◆►▶])\s*|[-*+]\s+)')
+
+
+def _mask_retrieval_punctuation(text):
+    """Replace formatting symbols with spaces and preserve source offsets."""
+    marker = _LIST_MARKER.match(text)
+    marker_end = marker.end() if marker else 0
+    mask = _bracket_mask(text)
+    return ''.join(
+        ' ' if i < marker_end or (
+            mask[i] != chr(0) and unicodedata.category(char)[0] in 'PS'
+            and char not in _LIBRARY_PUNCTUATION
+        ) else char
+        for i, char in enumerate(text)
+    )
+
+
+def clean_retrieval_text(text):
+    return re.sub(r'[ \t]+', ' ', _mask_retrieval_punctuation(text.strip())).strip()
 
 
 def _complete_term(value):
     # Bracket contents remain attached to the target; ignore trailing brackets
     # only for completeness checking, not in the emitted original text.
-    base=re.sub(r'(?:\([^()]*\)|（[^（）]*）)\s*$','',value).strip()
+    base=_bracket_mask(value).replace('\0','').strip()
     if re.search(r'伴|合并|由于|继发|并发|考虑|诊断|患者|为|建议|\s',base):return False
     return bool(re.search(r'(?:病|炎|症|瘤|癌|梗死|不全|结石|溃疡|血压|贫血|造影|内镜检查|综合征|感染|积液|水肿|征|液|术)$',base) or
                 re.fullmatch(r'(?:[A-Z][0-9]{2}(?:\.[0-9A-Za-z.*+]+)?|[0-9]{2,3}\.[0-9A-Za-z.*+]+)',base))
 
 
-def medical_ranges(text, is_known=None):
-    """Conservatively divide a range only when every part is a complete term."""
-    if is_known and is_known(text):return [text]
-    fragments=_outside_parts(text, '、,，及与和', whitespace=True)
-    complete=lambda v: bool(is_known and is_known(v)) or _complete_term(v)
-    # Explicit state heads delimit independent scopes, without dropping their text.
-    state_head=re.compile(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)')
-    def state_term(value):
-        core=state_head.sub('',value).strip()
-        core=re.sub(r'(?:病史|史)$','',core) if value.startswith('既往') else core
-        return complete(core)
-    if CONTEXT.search(text):
-        if len(fragments)>1 and all(state_term(v) for v in fragments):
-            return fragments
+_WEAK_SEPARATORS = '、,，及与和'
+_RELATION_HEAD = re.compile(r'^(?:伴|并发|合并|由于|继发)')
+
+
+def _numeric_qualifier(text):
+    return re.fullmatch(r'[0-9]+\s*[型级期度]', numeric_name_key(text)) is not None
+
+
+def incomplete_recall_queries(text):
+    """Provide extra search views for incomplete pieces inside a merged target."""
+    fragments = _outside_parts(text, _WEAK_SEPARATORS, whitespace=True)
+    if len(fragments) < 2 or not any(map(_complete_term, fragments)):
+        return []
+    return list(dict.fromkeys(
+        part for part in fragments
+        if not _complete_term(part) and not _numeric_qualifier(part)
+        and not _RELATION_HEAD.match(part) and _WORD.search(part)
+    ))
+
+
+def medical_ranges(text):
+    """Split complete targets without dropping adjacent incomplete text."""
+    fragments = _outside_parts(text, _WEAK_SEPARATORS, whitespace=True)
+    if len(fragments) < 2:
         return [text]
-    if len(fragments)>1 and all(complete(v) for v in fragments):return fragments
-    return [text]
+
+    state_head = re.compile(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)')
+    has_context = CONTEXT.search(_bracket_mask(text))
+
+    ranges = []
+    pending = None
+    offset = 0
+    for fragment in fragments:
+        start = text.index(fragment, offset)
+        end = start + len(fragment)
+        offset = end
+        core = state_head.sub('', fragment).strip() if has_context else fragment
+        if fragment.startswith('既往'):
+            core = re.sub(r'(?:病史|史)$', '', core)
+        if _complete_term(core):
+            ranges.append((start if pending is None else pending, end))
+            pending = None
+        elif ranges and pending is None and (
+            _RELATION_HEAD.match(fragment)
+            or _numeric_qualifier(fragment)
+        ):
+            ranges[-1] = (ranges[-1][0], end)
+        elif pending is None:
+            pending = start
+
+    if not ranges:
+        return [text]
+    if pending is not None:
+        ranges[-1] = (ranges[-1][0], offset)
+    if len(ranges) == 1:
+        return [text]
+    return [text[start:end] for start, end in ranges]
 
 
-def split_targets(text,kind,is_known=None):
+def split_targets(text,kind,original_text=None):
     output=[]
     for sentence in candidate_ranges(text):
-        parts=medical_ranges(sentence,is_known)
-        for part in parts:
-            inferred='procedure' if re.search(r'切除|缝合|置换|穿刺|造口|消融|手术|术$|植入|成形|造影',part) else 'disease'
-            ambiguous_scope=CONTEXT.search(sentence) and len(parts)>1 and not all(re.match(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)',v) for v in parts)
-            output.append(Target(text=part,scope_text=sentence if ambiguous_scope else None,coding_type=inferred if kind=='auto' else kind))
+        cleaned = _mask_retrieval_punctuation(sentence)
+        parts = medical_ranges(cleaned.strip())
+        offset = 0
+        for i, part in enumerate(parts):
+            start = cleaned.index(part, offset)
+            offset = start + len(part)
+            term = re.sub(r'[ \t]+', ' ', part).strip()
+            if not term:
+                continue
+            raw_part = sentence[0 if i == 0 else start:len(sentence) if i == len(parts)-1 else offset]
+            source = evidence_span(original_text, raw_part) if original_text is not None else None
+            inferred='procedure' if re.search(r'切除|缝合|置换|穿刺|造口|消融|手术|术$|植入|成形|造影',_bracket_mask(term).replace(chr(0),'')) else 'disease'
+            ambiguous_scope=CONTEXT.search(_bracket_mask(sentence)) and len(parts)>1 and not all(re.match(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)',v) for v in parts)
+            output.append(Target(text=term, source_span=source,
+                                 scope_text=sentence if ambiguous_scope else None,
+                                 coding_type=inferred if kind=='auto' else kind))
     return output
 
 
 def relation_queries(text, is_known=None):
     # Retrieval views only; components are not independent confirmed diagnoses.
     tokens=re.compile(r'继发于|伴有|合并|并发|由于|继发|伴')
-    stack=[];positions=[]
-    for m in tokens.finditer(text):
-        prefix=text[:m.start()]
-        depth=sum(prefix.count(c) for c in '(（[【{')-sum(prefix.count(c) for c in ')）]】}')
-        if depth==0 and not (m.start()>0 and text[m.start()-1]=='不'):
-            positions.append(m)
+    outside = _bracket_mask(text)
+    positions = [m for m in tokens.finditer(outside)
+                 if m.start() == 0 or outside[m.start()-1] != '不']
     if not positions:return [text]
     components=[];start=0
     for m in positions:
         components.append(text[start:m.start()].strip());start=m.end()
     components.append(text[start:].strip())
-    complete=lambda value: bool(value) and (bool(is_known and is_known(value)) or _complete_term(value))
-    if not all(complete(v) for v in components):return [text]
+    if not all(_complete_term(v) or (is_known and is_known(v)) for v in components):return [text]
     return list(dict.fromkeys([text]+components))

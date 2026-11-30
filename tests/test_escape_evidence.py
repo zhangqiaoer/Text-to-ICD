@@ -16,7 +16,7 @@ def test_evidence_key_and_span():
 
 
 def test_decide_many_tolerates_markdown_escape_backslashes(settings):
-    body = {'results': [{'reference_id': '0:disease', 'candidate_id': 'cand1',
+    body = {'results': [{'reference_id': '0:disease', 'candidate_id': '1',
                          'input_text': '再燃性斑疹伤寒[布里尔病]', 'status': 'recommended',
                          'reason': 'ok', 'missing_information': []}]}
     service = LLMService(settings.llm, httpx.Client(transport=httpx.MockTransport(lambda r: _response(body))))
@@ -24,7 +24,7 @@ def test_decide_many_tolerates_markdown_escape_backslashes(settings):
     settings.llm.model = 'test'
     try:
         text = '• 再燃性斑疹伤寒\\[布里尔病\\]'
-        refs = [{'reference_id': '0:disease', 'query': text, 'coding_type': 'disease',
+        refs = [{'reference_id': '0:disease', 'source_text': text, 'coding_type': 'disease',
                  'candidates': [{'id': 'cand1', 'clinical_name': '再燃性斑疹伤寒\\[布里尔病\\]'}]}]
         decisions = service.decide_many(text, refs)
         assert decisions[0].status == 'recommended'
