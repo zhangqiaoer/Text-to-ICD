@@ -28,8 +28,8 @@ def test_multi_disease_procedure_in_one_post_after_all_retrieval(settings,repo,t
         output=[]
         for name,kind,code in [('2型糖尿病','disease','E11.900x001'),('腹腔镜胆囊切除术','procedure','00.0100x001')]:
             ref=next(r for r in payload['references'] if r['coding_type']==kind and name in r['source_text'])
-            assert any(c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'] for c in payload['candidate_catalog'])
-            output.append(decision(ref['reference_id'],name,kind,code,next(c['candidate_id'] for c in payload['candidate_catalog'] if c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'])))
+            assert any(c['clinical_name']==name for c in ref['candidates'])
+            output.append(decision(ref['reference_id'],name,kind,code,next(c['candidate_id'] for c in ref['candidates'] if c['clinical_name']==name)))
         return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'results':output})}}]})
     llm=LLMService(settings.llm,httpx.Client(transport=httpx.MockTransport(handler)))
     retrieval=RetrievalService(settings,repo,Vector(),Reranker())
@@ -78,8 +78,8 @@ def test_multiple_diseases_in_one_paragraph_and_missing_mapping(settings,repo):
         payload=json.loads(json.loads(request.content)['messages'][1]['content'])
         output=[]
         for name,code in [('2型糖尿病','E11.900x001'),('霍乱','A00.000')]:
-            ref=next(r for r in payload['references'] if any(c['clinical_name']==name and c['candidate_id'] in r['candidate_ids'] for c in payload['candidate_catalog']))
-            output.append(decision(ref['reference_id'],name,'disease',code,next(c['candidate_id'] for c in payload['candidate_catalog'] if c['clinical_name']==name and c['candidate_id'] in ref['candidate_ids'])))
+            ref=next(r for r in payload['references'] if any(c['clinical_name']==name for c in r['candidates']))
+            output.append(decision(ref['reference_id'],name,'disease',code,next(c['candidate_id'] for c in ref['candidates'] if c['clinical_name']==name)))
         return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'results':output})}}]})
     class Vector:
         def search(self,*args): return []

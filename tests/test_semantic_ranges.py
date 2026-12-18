@@ -26,7 +26,7 @@ def test_conservative_target_ranges(text,expected):
 def test_incomplete_fragments_do_not_block_independent_targets():
     text = normalize('糖尿病、胃、十二指肠溃疡、高血压；结核性肺炎，痰培养阳性')
     assert [target.text for target in split_targets(text, 'auto')] == [
-        '糖尿病', '胃、十二指肠溃疡', '高血压', '结核性肺炎,痰培养阳性',
+        '糖尿病', '十二指肠溃疡', '高血压', '结核性肺炎,痰培养阳性',
     ]
 
 
@@ -56,7 +56,26 @@ def test_incomplete_parts_are_recall_views_but_numeric_qualifiers_are_not():
     text = normalize('糖尿病、胃、十二指肠溃疡、甲减、高血压、3级')
     targets = split_targets(text, 'auto')
     assert [target.text for target in targets] == [
-        '糖尿病', '胃、十二指肠溃疡', '甲减、高血压、3级',
+        '糖尿病', '十二指肠溃疡', '高血压、3级',
     ]
-    assert [incomplete_recall_queries(target.text) for target in targets] == [[], ['胃'], ['甲减']]
+    assert [target.context_queries for target in targets] == [
+        ('糖尿病、胃',),
+        ('胃、十二指肠溃疡', '十二指肠溃疡、甲减'),
+        ('甲减、高血压、3级',),
+    ]
     assert incomplete_recall_queries(normalize('高血压、Ⅱ 级')) == []
+
+
+@pytest.mark.parametrize('middle', [
+    '未做细菌学和组织学检查',
+    '细菌学和组织学检查都没做',
+    '尚无细菌学或组织学检查结果',
+])
+def test_uncertain_middle_context_is_available_to_both_adjacent_targets(middle):
+    raw = f'肺结核，{middle}，糖尿病'
+    left, right = split_targets(normalize(raw), 'auto', raw)
+    assert (left.text, right.text) == ('肺结核', '糖尿病')
+    assert left.source_span == f'肺结核，{middle}'
+    assert right.source_span == f'{middle}，糖尿病'
+    assert left.context_queries == (normalize(left.source_span),)
+    assert right.context_queries == (normalize(right.source_span),)

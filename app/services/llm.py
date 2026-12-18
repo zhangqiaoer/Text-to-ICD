@@ -1,10 +1,11 @@
 import json
 import copy
 from pydantic import BaseModel,ConfigDict,ValidationError
-from app.models.schemas import BatchDecisions
+from app.models.schemas import BatchDecisionItem, BatchDecisions
 from app.prompts.coding_prompt import SYSTEM
 from app.services.model_client import ModelHTTP
-from app.services.text import evidence_key
+from app.services.text import evidence_key, normalize, split_targets
+from app.core.logging import event
 from app.core.errors import ServiceError
 from app.services.llm_request_log import LLMRequestLogger
 
@@ -14,7 +15,22 @@ def parse_json(content,schema):
     payload=json.loads(text)
     if schema is BatchDecisions and isinstance(payload,list):
         payload={'results':payload}
-    return schema.model_validate(payload)
+    try:
+        return schema.model_validate(payload)
+    except ValidationError:
+        if schema is not BatchDecisions or not isinstance(payload, dict) or set(payload) != {'results'}:
+            raise
+        rows = payload['results']
+        max_rows = BatchDecisions.model_json_schema()['properties']['results']['maxItems']
+        if not isinstance(rows, list) or not 1 <= len(rows) <= max_rows:
+            raise
+        valid = []
+        for row in rows:
+            try:
+                valid.append(BatchDecisionItem.model_validate(row))
+            except ValidationError:
+                event('llm_decision_rejected', code='invalid_llm_row')
+        return BatchDecisions(results=valid)
 
 class LLMService(ModelHTTP):
     def __init__(self,config,client=None):
@@ -64,20 +80,15 @@ class LLMService(ModelHTTP):
     def decide_many(self,text,references):
         if not references: raise ServiceError('empty_references','没有检索参考，不调用 LLM',422)
         # The model sees clinical names and request-local IDs only.
-        payload_refs = []
-        catalog = {}
-        for reference in references:
-            candidate_ids = []
-            for row in reference['candidates']:
-                candidate_ids.append(row['id'])
-                catalog.setdefault(row['id'], {'candidate_id': row['id'], 'clinical_name': row['clinical_name']})
-            payload_refs.append({
-                'reference_id': reference['reference_id'],
-                'source_text': reference['source_text'],
-                'coding_type': reference['coding_type'],
-                'candidate_ids': candidate_ids,
-            })
-        payload = {'text': text, 'references': payload_refs, 'candidate_catalog': list(catalog.values())}
+        payload_refs = [{
+            'reference_id': reference['reference_id'],
+            'source_text': reference['source_text'],
+            'coding_type': reference['coding_type'],
+            **({'focus_text': reference['focus_text']} if reference.get('focus_text') else {}),
+            'candidates': [{'candidate_id': row['id'], 'clinical_name': row['clinical_name']}
+                           for row in reference['candidates']],
+        } for reference in references]
+        payload = {'text': text, 'references': payload_refs}
         whole_catalog = {}
         whole_order = {}
         for source in references:
@@ -100,7 +111,8 @@ class LLMService(ModelHTTP):
                             if cid not in allowed_whole]
                 if excluded:
                     ref['excluded_whole_candidate_ids'] = excluded
-        all_candidates = [*payload['candidate_catalog'], *payload.get('whole_text_candidates', ())]
+        all_candidates = [row for ref in payload_refs for row in ref['candidates']]
+        all_candidates.extend(payload.get('whole_text_candidates', ()))
         short_ids = {stable_id: str(i) for i, stable_id in enumerate(
             dict.fromkeys(row['candidate_id'] for row in all_candidates), 1
         )}
@@ -108,38 +120,51 @@ class LLMService(ModelHTTP):
         for row in all_candidates:
             row['candidate_id'] = short_ids[row['candidate_id']]
         for ref in payload_refs:
-            for field in ('candidate_ids', 'excluded_whole_candidate_ids'):
-                if field in ref:
-                    ref[field] = [short_ids[cid] for cid in ref[field]]
+            if 'excluded_whole_candidate_ids' in ref:
+                ref['excluded_whole_candidate_ids'] = [
+                    short_ids[cid] for cid in ref['excluded_whole_candidate_ids']
+                ]
         result=self.structured_once(SYSTEM,payload,BatchDecisions)
         allowed={r['reference_id']:r for r in references}
-        seen=set()
+        spans = [target.source_span for target in split_targets(normalize(text), 'auto', text)]
+        spans.extend(reference['source_text'] for reference in references)
+        evidence_keys = [evidence_key(span) for span in dict.fromkeys(spans) if span]
+        original_key = evidence_key(text)
+        seen = set()
+        accepted = []
+        first_error = None
         for item in result.results:
-            reference=allowed.get(item.reference_id)
-            if reference is None:
-                raise ServiceError('llm_reference_mismatch','模型返回未知参考组或编码类型不符')
-            group_source = reference['source_text']
-            evidence = evidence_key(item.input_text).strip()
-            if not evidence or not group_source or evidence not in evidence_key(text) or evidence not in evidence_key(group_source):
-                raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
-            if item.candidate_id is not None:
-                stable_id = stable_ids_by_short_id.get(item.candidate_id)
-                if stable_id is None:
-                    raise ServiceError('llm_outside_candidates','模型返回未知候选ID')
-                item.candidate_id = stable_id
-                eligible = [*reference['candidates'], *reference.get('whole_candidates', ())]
-                chosen = next((c for c in eligible if c['id'] == item.candidate_id), None)
-                if chosen is None:
-                    raise ServiceError('llm_outside_candidates','模型返回的候选ID不属于对应参考组')
-                identical_names = [c for c in eligible if c['clinical_name'] == chosen['clinical_name']]
-                if len({c['id'] for c in identical_names}) > 1 and item.status == 'recommended':
-                    item.status = 'need_review'
-                    item.reason = (item.reason + '；多个候选名称相同，需核实具体记录')[:160]
-            identity=(reference['coding_type'],item.input_text,item.candidate_id)
-            if identity in seen: raise ServiceError('duplicate_llm_target','模型重复输出同一目标')
-            seen.add(identity)
-            if item.status=='recommended' and item.missing_information: item.status='need_review'
-        return result.results
+            try:
+                reference=allowed.get(item.reference_id)
+                if reference is None:
+                    raise ServiceError('llm_reference_mismatch','模型返回未知参考组或编码类型不符')
+                evidence = evidence_key(item.input_text).strip()
+                if not evidence or evidence not in original_key or not any(evidence in key for key in evidence_keys):
+                    raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
+                if item.candidate_id is not None:
+                    stable_id = stable_ids_by_short_id.get(item.candidate_id)
+                    if stable_id is None:
+                        raise ServiceError('llm_outside_candidates','模型返回未知候选ID')
+                    item.candidate_id = stable_id
+                    eligible = [*reference['candidates'], *reference.get('whole_candidates', ())]
+                    chosen = next((c for c in eligible if c['id'] == item.candidate_id), None)
+                    if chosen is None:
+                        raise ServiceError('llm_outside_candidates','模型返回的候选ID不属于对应参考组')
+                    identical_names = [c for c in eligible if c['clinical_name'] == chosen['clinical_name']]
+                    if len({c['id'] for c in identical_names}) > 1 and item.status == 'recommended':
+                        item.status = 'need_review'
+                        item.reason = (item.reason + '；多个候选名称相同，需核实具体记录')[:160]
+                identity=(item.reference_id, evidence, item.candidate_id)
+                if identity in seen: raise ServiceError('duplicate_llm_target','模型重复输出同一目标')
+                seen.add(identity)
+                if item.status=='recommended' and item.missing_information: item.status='need_review'
+                accepted.append(item)
+            except ServiceError as exc:
+                first_error = first_error or exc
+                event('llm_decision_rejected', code=exc.code, reference_id=item.reference_id)
+        if not accepted and first_error:
+            raise first_error
+        return accepted
 
     def probe(self):
         class Probe(BaseModel):

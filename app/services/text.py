@@ -186,7 +186,7 @@ def _complete_term(value):
     # only for completeness checking, not in the emitted original text.
     base=_bracket_mask(value).replace('\0','').strip()
     if re.search(r'伴|合并|由于|继发|并发|考虑|诊断|患者|为|建议|\s',base):return False
-    return bool(re.search(r'(?:病|炎|症|瘤|癌|梗死|不全|结石|溃疡|血压|贫血|造影|内镜检查|综合征|感染|积液|水肿|征|液|术)$',base) or
+    return bool(re.search(r'(?:病|炎|症|瘤|癌|梗死|不全|结石|溃疡|血压|贫血|造影|内镜检查|综合征|感染|结核|积液|水肿|征|液|术)$',base) or
                 re.fullmatch(r'(?:[A-Z][0-9]{2}(?:\.[0-9A-Za-z.*+]+)?|[0-9]{2,3}\.[0-9A-Za-z.*+]+)',base))
 
 
@@ -211,17 +211,19 @@ def incomplete_recall_queries(text):
 
 
 def medical_ranges(text):
-    """Split complete targets without dropping adjacent incomplete text."""
+    """Return each target range and its bounded neighboring query ranges."""
     fragments = _outside_parts(text, _WEAK_SEPARATORS, whitespace=True)
     if len(fragments) < 2:
-        return [text]
+        return [(0, len(text), [])]
 
     state_head = re.compile(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)')
     has_context = CONTEXT.search(_bracket_mask(text))
 
     ranges = []
+    gaps = []
     pending = None
     offset = 0
+    gap_end = None
     for fragment in fragments:
         start = text.index(fragment, offset)
         end = start + len(fragment)
@@ -230,43 +232,55 @@ def medical_ranges(text):
         if fragment.startswith('既往'):
             core = re.sub(r'(?:病史|史)$', '', core)
         if _complete_term(core):
-            ranges.append((start if pending is None else pending, end))
+            if ranges and pending is not None:
+                gaps.append((len(ranges) - 1, pending, gap_end))
+            ranges.append([pending if not ranges and pending is not None else start, end])
             pending = None
         elif ranges and pending is None and (
             _RELATION_HEAD.match(fragment)
             or _numeric_qualifier(fragment)
         ):
-            ranges[-1] = (ranges[-1][0], end)
-        elif pending is None:
-            pending = start
+            ranges[-1][1] = end
+        else:
+            if pending is None:
+                pending = start
+            gap_end = end
 
-    if not ranges:
-        return [text]
+    if len(ranges) < 2:
+        return [(0, len(text), [])]
     if pending is not None:
-        ranges[-1] = (ranges[-1][0], offset)
-    if len(ranges) == 1:
-        return [text]
-    return [text[start:end] for start, end in ranges]
+        ranges[-1][1] = offset
+
+    contexts = [[] for _ in ranges]
+    for left, gap_start, gap_end in gaps:
+        contexts[left].append((ranges[left][0], gap_end))
+        contexts[left + 1].append((gap_start, ranges[left + 1][1]))
+    return [(start, end, queries) for (start, end), queries in zip(ranges, contexts)]
 
 
 def split_targets(text,kind,original_text=None):
     output=[]
     for sentence in candidate_ranges(text):
         cleaned = _mask_retrieval_punctuation(sentence)
-        parts = medical_ranges(cleaned.strip())
-        offset = 0
-        for i, part in enumerate(parts):
-            start = cleaned.index(part, offset)
-            offset = start + len(part)
-            term = re.sub(r'[ \t]+', ' ', part).strip()
+        container = cleaned.strip()
+        offset = len(cleaned) - len(cleaned.lstrip())
+        parts = medical_ranges(container)
+        contexts = CONTEXT.search(_bracket_mask(sentence)) and len(parts)>1
+        separate_states = all(re.match(
+            r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)',container[start:end]
+        ) for start, end, _ in parts)
+        for i, (start, end, queries) in enumerate(parts):
+            term = clean_retrieval_text(container[start:end])
             if not term:
                 continue
-            raw_part = sentence[0 if i == 0 else start:len(sentence) if i == len(parts)-1 else offset]
+            left = min([start, *(a for a, _ in queries)])
+            right = max([end, *(b for _, b in queries)])
+            raw_part = sentence[0 if i == 0 else left+offset:len(sentence) if i == len(parts)-1 else right+offset]
             source = evidence_span(original_text, raw_part) if original_text is not None else None
             inferred='procedure' if re.search(r'切除|缝合|置换|穿刺|造口|消融|手术|术$|植入|成形|造影',_bracket_mask(term).replace(chr(0),'')) else 'disease'
-            ambiguous_scope=CONTEXT.search(_bracket_mask(sentence)) and len(parts)>1 and not all(re.match(r'^(?:否认|未见|排除|疑似|考虑|待排|可能|既往|拟行|未行|计划)',v) for v in parts)
             output.append(Target(text=term, source_span=source,
-                                 scope_text=sentence if ambiguous_scope else None,
+                                 scope_text=sentence if contexts and not separate_states else None,
+                                 context_queries=tuple(clean_retrieval_text(container[a:b]) for a,b in queries),
                                  coding_type=inferred if kind=='auto' else kind))
     return output
 

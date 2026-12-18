@@ -29,13 +29,27 @@ def test_id_lookup_uses_selected_row_and_preserves_conflicts(repo):
     with pytest.raises(ServiceError):resolve_candidate_mapping(repo,rows[0]['id'],'procedure','test')
     with pytest.raises(ServiceError):resolve_candidate_mapping(repo,rows[0]['id'],'disease','another-version')
 
-@pytest.mark.parametrize('code,additional,code_field',[('A+X*','','clinical_code'),('A','B','clinical_code'),('B','B','additional_code')])
-def test_unsupported_code_rules_require_review(repo,code,additional,code_field):
-    row=repo.exact('disease','A00.000','test')[0]
+@pytest.mark.parametrize('original,code,additional,code_field,expected_review', [
+    ('E11.900x001', 'A+', 'B*', 'clinical_code', False),
+    ('E11.900x001', 'A+X*', '', 'clinical_code', False),
+    ('E11.900x001', 'A', 'B', 'clinical_code', False),
+    ('E11.900x001', 'B', 'B', 'additional_code', True),
+    ('A00.000', 'A+', 'B*', 'clinical_code', True),
+])
+def test_additional_code_review_respects_mapped_primary(repo, original, code, additional, code_field, expected_review):
+    row = repo.exact('disease', original, 'test')[0]
+    raw_code = code if code_field == 'clinical_code' else ''
     with repo.connection() as db:
-        db.execute('UPDATE records SET clinical_code=?, additional_code=?, code_field=? WHERE id=?',(code,additional,code_field,row['id']))
-    selected=resolve_candidate_mapping(repo,row['id'],'disease','test')
-    assert selected['requires_review'] and selected['review_reasons']
+        db.execute(
+            'UPDATE records SET clinical_code=?, raw_clinical_code=?, additional_code=?, code_field=? WHERE id=?',
+            (code, raw_code, additional, code_field, row['id']),
+        )
+    selected = resolve_candidate_mapping(repo, row['id'], 'disease', 'test')
+    assert selected['requires_review'] is expected_review
+    assert bool(selected['review_reasons']) is expected_review
+    if code_field == 'additional_code':
+        assert '原始主编码为空，附加码不能自动确认为独立主编码' in selected['review_reasons']
+
 
 def test_llm_failure_keeps_exact_results(settings,repo):
     class Retrieval:

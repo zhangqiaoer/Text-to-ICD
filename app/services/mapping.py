@@ -28,10 +28,16 @@ def resolve_candidate_mapping(repository, candidate_id, kind, version):
     reasons=[]
     if row.get('code_field') == 'additional_code':
         reasons.append('原始主编码为空，附加码不能自动确认为独立主编码')
-    if any(mark in row['clinical_code'] or mark in row.get('additional_code','') for mark in ('+', '*')):
-        reasons.append('组合或新建编码规则尚未自动校验，需人工审核')
-    if row.get('additional_code') and row.get('code_field') != 'additional_code':
-        reasons.append('存在附加码，附加编码规则尚未自动校验')
+    has_mapped_primary = (
+        row.get('code_field') == 'clinical_code'
+        and bool((row.get('raw_clinical_code') or '').strip())
+        and result['insurance']['mapping_status'] == 'mapped'
+    )
+    if not has_mapped_primary:
+        if any(mark in row['clinical_code'] or mark in row.get('additional_code','') for mark in ('+', '*')):
+            reasons.append('组合或新建编码规则尚未自动校验，需人工审核')
+        if row.get('additional_code') and row.get('code_field') != 'additional_code':
+            reasons.append('存在附加码，附加编码规则尚未自动校验')
     result['requires_review'] = bool(reasons) or result.get('requires_review',False)
     result['review_reasons'] = reasons
     return result

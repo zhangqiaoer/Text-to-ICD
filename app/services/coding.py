@@ -111,7 +111,7 @@ class CodingService:
                         whole_exact_id = row['id']
                         targets = [Target(text=whole, coding_type=row['coding_type'],
                                           source_span=evidence_span(request.text, whole_source))]
-                unique = {(normalize(t.text), t.coding_type): t for t in targets}
+                unique = {(normalize(t.text), t.coding_type, t.context_queries): t for t in targets}
                 targets = list(unique.values())
             if not targets or not any(re.search(r'[A-Za-z0-9\u4e00-\u9fff]',t.text) for t in targets):
                 raise ServiceError('no_valid_target','输入没有有效医学目标',422)
@@ -143,7 +143,9 @@ class CodingService:
             for i,target in enumerate(targets):
                 pieces=relation_queries(target.text, is_known_for_recall)
                 if recommend:
-                    pieces = list(dict.fromkeys([*pieces, *incomplete_recall_queries(target.text)]))
+                    pieces = list(dict.fromkeys([
+                        *target.context_queries, *pieces, *incomplete_recall_queries(target.text)
+                    ]))
                 equivalent=[]
                 check_lab_results = recommend and target.coding_type == 'disease'
                 if check_lab_results:
@@ -156,8 +158,12 @@ class CodingService:
                     equivalent=list(equivalent_by_id.values())
                 # Only whole-target exact hits bypass retrieval, never substring matches.
                 kinds_to_check=('disease','procedure') if request.coding_type=='auto' else (target.coding_type,)
-                exact_rows = [row for kind in kinds_to_check for row in lookup_exact(target.text, kind)]
-                if (recommend and len(exact_rows)==1
+                exact_queries = (*target.context_queries, target.text) if recommend else (target.text,)
+                exact_rows = _unique_round_robin([
+                    [row for kind in kinds_to_check for row in lookup_exact(query, kind)]
+                    for query in exact_queries
+                ])
+                if (recommend and not target.context_queries and len(exact_rows)==1
                         and not any(row['id']!=exact_rows[0]['id'] for row in equivalent)):
                     exact_row=exact_rows[0]
                     variants=self.meta.exact(exact_row['coding_type'],exact_row['clinical_code'],version)
@@ -235,6 +241,7 @@ class CodingService:
                     rid=f'{i}:{kind}'
                     groups[rid]={'reference_id':rid,'query_index':i,'source_span':target.source_span,'query':target.scope_text or target.text,
                                  'retrieval_query':target.text,'retrieval_queries':pieces,'coding_type':kind,
+                                 **({'focus_text':target.text} if recommend and target.context_queries else {}),
                                  'candidates':candidates,'warnings':errors,'timings':stages}
                     if check_lab_results and kind == 'disease':
                         groups[rid].update(check_lab_results=True,
@@ -267,26 +274,36 @@ class CodingService:
         if use_llm and references:
             try:
                 with timed('llm',timings): decisions=self.llm.decide_many(request.text,references)
+                source_spans = [target.source_span for target in targets if target.source_span]
+                original_key = evidence_key(request.text)
                 for decision in decisions:
-                    if decision.reference_id not in offered: raise ServiceError('llm_reference_mismatch','模型参考组不合法')
-                    group=groups[decision.reference_id]
-                    chosen=offered[decision.reference_id].get(decision.candidate_id)
-                    if decision.candidate_id and chosen is None:
-                        raise ServiceError('llm_outside_candidates','候选ID不属于对应参考组')
-                    source_text = group.get('source_span') or evidence_span(request.text, group['retrieval_query'])
-                    quote = evidence_key(decision.input_text).strip()
-                    if not quote or not source_text or quote not in evidence_key(source_text) or quote not in evidence_key(request.text):
-                        raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
-                    evidence = [decision.input_text] if decision.input_text else []
-                    internal=Decision(code=chosen['clinical_code'] if chosen else None,
-                                      candidate_id=decision.candidate_id, status=decision.status,
-                                      reason=decision.reason, evidence=evidence,
-                                      missing_information=decision.missing_information)
-                    work.append((group,source_text or decision.input_text or group['retrieval_query'],internal))
+                    try:
+                        if decision.reference_id not in offered: raise ServiceError('llm_reference_mismatch','模型参考组不合法')
+                        group=groups[decision.reference_id]
+                        chosen=offered[decision.reference_id].get(decision.candidate_id)
+                        if decision.candidate_id and chosen is None:
+                            raise ServiceError('llm_outside_candidates','候选ID不属于对应参考组')
+                        source_text = group.get('source_span') or evidence_span(request.text, group['retrieval_query'])
+                        quote = evidence_key(decision.input_text).strip()
+                        if not quote or quote not in original_key or not any(quote in evidence_key(span) for span in source_spans):
+                            raise ServiceError('invalid_extraction_evidence','编码目标不是对应原文片段的连续内容')
+                        evidence = [evidence_span(request.text, decision.input_text.strip()) or decision.input_text]
+                        internal=Decision(code=chosen['clinical_code'] if chosen else None,
+                                          candidate_id=decision.candidate_id, status=decision.status,
+                                          reason=decision.reason, evidence=evidence,
+                                          missing_information=decision.missing_information)
+                        work.append((group,source_text or decision.input_text or group['retrieval_query'],internal))
+                    except ServiceError as exc:
+                        warnings.append({'code': exc.code, 'message': exc.message,
+                                         'reference_id': decision.reference_id})
                 if len(work)>maximum: raise ServiceError('too_many_llm_targets','模型输出目标超过数量限制')
                 llm_completed=True
             except ServiceError as exc:
-                warnings.append({'code':exc.code,'message':exc.message})
+                warning = {'code': exc.code, 'message': exc.message}
+                if exc.code in ('llm_reference_mismatch', 'llm_outside_candidates',
+                                'invalid_extraction_evidence', 'duplicate_llm_target'):
+                    warning['scope'] = 'llm_decision'
+                warnings.append(warning)
                 work=list(exact_work)
         if recommend:
             substantive = {g['query_index'] for g, _, d in work if d.status != 'no_target'}
@@ -320,7 +337,8 @@ class CodingService:
             elif candidates and candidates[0].get('exact_code') and not search_only:
                 decision=Decision(code=candidates[0]['clinical_code'],candidate_id=candidates[0]['id'],status='need_review',reason='临床编码精确命中，仍需确认原文事实',evidence=[],missing_information=[])
             if llm_completed and references:
-                warnings.append({'code':'llm_target_omitted','message':f'模型未覆盖第 {i+1} 个原文段落，返回待审核候选'})
+                warnings.append({'code':'llm_target_omitted','reference_id':group['reference_id'],
+                                 'message':f'模型未覆盖第 {i+1} 个原文段落，返回待审核候选'})
             work.append((group,target.text,decision))
         if len(work)>maximum:
             raise ServiceError('too_many_results','结果数量超过配置上限，请减少单次输入',422)
@@ -352,7 +370,7 @@ class CodingService:
                         decision.reason+='；'+review_reason
                     for reason in review_reasons(group['query'],selected):
                         decision.status='need_review';decision.reason+='；'+reason
-                if (warnings or group['warnings']) and decision.status=='recommended': decision.status='need_review'
+                if (any('reference_id' not in warning and warning.get('scope') != 'llm_decision' for warning in warnings) or group['warnings']) and decision.status=='recommended': decision.status='need_review'
                 result={'candidate_id':decision.candidate_id,'input_text':input_text,'coding_type':group['coding_type'],'source_version':version,
                         'retrieval_reference_id':group['reference_id'],
                         'match_method':group.get('match_method','retrieval'),
@@ -377,6 +395,30 @@ class CodingService:
                 stages['target_other_ms']=round(max(0,stages['target_total_ms']-stages.get('mapping_ms',0)-stages.get('candidate_mapping_ms',0)),3)
                 if request.debug: result['timings']=stages
                 results.append(result)
+        if recommend:
+            merged = []
+            diagnoses = {}
+            for result in results:
+                record_id = result['candidate_id']
+                if not record_id or result['coding_type'] != 'disease':
+                    merged.append(result)
+                    continue
+                snippets = [result.get('source_text'), *result['recommendation']['evidence']]
+                snippets = list(dict.fromkeys(text for text in snippets if text))
+                if record_id in diagnoses:
+                    existing = diagnoses[record_id]
+                    existing['source_texts'] = list(dict.fromkeys([*existing['source_texts'], *snippets]))
+                    original = existing['recommendation']
+                    additional = result['recommendation']
+                    original['evidence'] = list(dict.fromkeys([*original['evidence'], *additional['evidence']]))
+                    if original['status'] == 'recommended' and additional['status'] == 'need_review':
+                        original.update(status=additional['status'], reason=additional['reason'],
+                                        missing_information=additional['missing_information'])
+                    continue
+                result['source_texts'] = snippets
+                diagnoses[record_id] = result
+                merged.append(result)
+            results = merged
         timings['targets_total_ms']=round(timings['retrieval_total_ms']+timings['mapping_total_ms'],3)
         duration=round((time.perf_counter()-started)*1000,3)
         timings['request_other_ms']=round(max(0,duration-sum(timings.get(k,0) for k in ('text_processing_ms','llm_ms','targets_total_ms'))),3)

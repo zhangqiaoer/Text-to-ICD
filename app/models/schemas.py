@@ -51,8 +51,8 @@ class Target(BaseModel):
     model_config = ConfigDict(extra='forbid')
     text: str = Field(min_length=1)
     coding_type: CodingType
-    # Set only for smart extraction, not the rule splitter or the empty exact fallback.
     source_span: str | None = None
+    context_queries: tuple[str, ...] = ()
 
 class BatchDecisionItem(BaseModel):
     """Six-field wire contract. Clinical fields are resolved by the backend."""

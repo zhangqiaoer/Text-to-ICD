@@ -21,7 +21,7 @@ def test_same_code_variants_reach_llm_and_conflict_is_reviewed(settings,repo):
     def handler(request):
         payload=json.loads(json.loads(request.content)['messages'][1]['content'])
         ref=next(r for r in payload['references'] if r['coding_type']=='disease')
-        candidates=[c for c in payload['candidate_catalog'] if c['candidate_id'] in ref['candidate_ids'] and c['clinical_name']=='唇癌']
+        candidates=[c for c in ref['candidates'] if c['clinical_name']=='唇癌']
         assert {c['candidate_id'] for c in candidates} == {'1', '2'}
         assert all('insurance' not in str(c) for c in candidates)
         result={'results':[{'reference_id':ref['reference_id'],'candidate_id':candidates[0]['candidate_id'],
@@ -100,7 +100,7 @@ def test_root_array_preserves_schema_and_candidate_checks(settings, case):
 
 
 @pytest.mark.parametrize('chosen', ['shared', 'other', 'unknown'])
-def test_shared_catalog_serializes_once_and_enforces_group_membership(settings, chosen):
+def test_inline_candidates_reuse_short_ids_and_enforce_group_membership(settings, chosen):
     settings.llm.base_url = 'http://model/v1'
     settings.llm.model = 'test'
     shared = {'id': 'shared', 'clinical_name': '共享候选', 'insurance_code': 'hidden'}
@@ -116,15 +116,17 @@ def test_shared_catalog_serializes_once_and_enforces_group_membership(settings, 
         messages = json.loads(request.content)['messages']
         payload = json.loads(messages[1]['content'])
         calls.append(payload)
-        assert payload['candidate_catalog'] == [
-            {'candidate_id': '1', 'clinical_name': '共享候选'},
-            {'candidate_id': '2', 'clinical_name': '另一候选'}]
-        assert [r['candidate_ids'] for r in payload['references']] == [['1'], ['1', '2']]
-        assert all(set(r) == {'reference_id', 'source_text', 'coding_type', 'candidate_ids'}
+        assert 'candidate_catalog' not in payload
+        assert [r['candidates'] for r in payload['references']] == [
+            [{'candidate_id': '1', 'clinical_name': '共享候选'}],
+            [{'candidate_id': '1', 'clinical_name': '共享候选'},
+             {'candidate_id': '2', 'clinical_name': '另一候选'}],
+        ]
+        assert all(set(r) == {'reference_id', 'source_text', 'coding_type', 'candidates'}
                    for r in payload['references'])
-        assert 'candidate_catalog' in messages[0]['content']
+        assert '当前组 candidates' in messages[0]['content']
         assert all(field not in messages[0]['content']
-                   for field in ('旧接口', 'target_text', 'retrieval_queries', 'search_term'))
+                   for field in ('旧接口', 'target_text', 'retrieval_queries', 'search_term', 'candidate_catalog'))
         item = {'reference_id': '0:disease', 'candidate_id': {'shared': '1', 'other': '2', 'unknown': '99'}[chosen], 'input_text': '甲',
                 'status': 'recommended', 'reason': '匹配', 'missing_information': []}
         return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({'results': [item]})}}]})
@@ -140,3 +142,14 @@ def test_shared_catalog_serializes_once_and_enforces_group_membership(settings, 
         assert len(calls) == 1
     finally:
         llm.close()
+
+
+def test_parse_batch_keeps_valid_rows_when_one_row_violates_schema():
+    from app.models.schemas import BatchDecisions
+    from app.services.llm import parse_json
+
+    valid = {'reference_id': '0:disease', 'candidate_id': '1', 'input_text': '甲',
+             'status': 'recommended', 'reason': '原文匹配', 'missing_information': []}
+    invalid = dict(valid, reference_id='1:disease', status='unknown')
+    parsed = parse_json(json.dumps({'results': [invalid, valid]}), BatchDecisions)
+    assert [item.reference_id for item in parsed.results] == ['0:disease']

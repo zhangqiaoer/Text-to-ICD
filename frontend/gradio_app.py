@@ -85,7 +85,8 @@ def recommend(text, kind="auto", k=5, rerank=True, llm=True):
         original=r.get('source_text') or r.get('original_text')
         if not original:
             original=r['input_text']
-        rows.append([original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
+        display_original = '<br>'.join(escape(str(t)).replace('\n', '<br>') for t in (r.get('source_texts') or [original]))
+        rows.append([display_original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
         for candidate in r.get('candidates',[]):
             insurance=candidate.get('insurance',{})
             candidates.append([original,display_clinical_code(candidate.get('clinical_code'), candidate.get('code_field')),candidate.get('clinical_name'),
@@ -126,7 +127,7 @@ def build_ui():
                         gr.HTML('<div class="icd-card-title"><span>02</span><strong>编码与医保映射</strong></div>')
                         status_html=gr.HTML(status_view([]))
                         elapsed=gr.Textbox(label='执行状态',interactive=False,placeholder='输入医学文本后开始查询')
-                        rows=gr.Dataframe(headers=['原始文本','类型','临床编码','临床名称','医保编码','医保名称','映射状态','推荐状态','理由'],interactive=False,label='推荐结果',elem_id='icd-recommendation-table',datatype=['str','str','str','str','str','str','html','html','str'])
+                        rows=gr.Dataframe(headers=['原始文本','类型','临床编码','临床名称','医保编码','医保名称','映射状态','推荐状态','理由'],interactive=False,label='推荐结果',elem_id='icd-recommendation-table',datatype=['html','str','str','str','str','str','html','html','str'])
                     with gr.Column(elem_classes=['icd-card']):
                         gr.HTML('<div class="icd-card-title"><span>03</span><strong>候选编码</strong></div><p class="icd-caption">保留候选及对应医保映射，供人工核对。</p>')
                         candidates=gr.Dataframe(datatype=['str','str','str','str','str','html','str','str','str','str','str'],label='候选临床编码及医保映射',headers=['目标','临床编码','临床名称','医保编码','医保名称','映射状态','BM25 分数','向量相似度','RRF 排名','Reranker 分数','最终排名'],interactive=False)

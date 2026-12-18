@@ -150,7 +150,7 @@ def test_local_candidate_limit_is_shared_across_types():
 
 @pytest.mark.parametrize('selection,evidence,warning', [
     ('whole', '胆囊', None),
-    ('whole', '贫血', 'invalid_extraction_evidence'),
+    ('whole', '胆囊相关手术；贫血', 'invalid_extraction_evidence'),
     ('other_local', '胆囊', 'llm_outside_candidates'),
     ('wrong_type', '胆囊', 'llm_outside_candidates'),
 ])
@@ -196,3 +196,38 @@ def test_whole_candidates_are_only_selectable_within_type_and_source(settings, r
         assert first['source_text'] == '胆囊相关手术'
         assert first['clinical']['code'] == whole['clinical_code']
         assert first['selection_source'] == 'whole_text'
+
+
+def test_cross_segment_evidence_merges_diagnosis_and_drops_only_invalid_row(settings, repo):
+    from app.services.coding import CodingService
+
+    disease = repo.exact('disease', 'E11.900x001', 'test')[0]
+    first, second = '患者接受治疗', '明确诊断为2型糖尿病'
+    text = f'{first}；{second}'
+
+    class Retrieval:
+        def exact_target(self, *args):
+            return []
+
+        def search(self, *args):
+            return [disease], [], {}
+
+    class LLM:
+        def decide_many(self, _, references):
+            return [
+                BatchDecisionItem(reference_id=ref['reference_id'], candidate_id=disease['id'],
+                                  input_text=quote, status='recommended', reason='有原文依据',
+                                  missing_information=[])
+                for ref, quote in ((references[0], second), (references[0], text),
+                                   (references[1], second))
+            ]
+
+    result = CodingService(settings, repo, Retrieval(), LLM()).run(
+        CodingRequest(text=text, coding_type='disease'))
+    assert len(result['results']) == 1
+    diagnosis = result['results'][0]
+    assert diagnosis['candidate_id'] == disease['id']
+    assert diagnosis['source_texts'] == [first, second]
+    assert diagnosis['recommendation']['evidence'] == [second]
+    assert diagnosis['recommendation']['status'] == 'recommended'
+    assert [warning['code'] for warning in result['warnings']] == ['invalid_extraction_evidence']
