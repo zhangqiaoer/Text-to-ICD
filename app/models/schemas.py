@@ -13,6 +13,12 @@ class CodingRequest(BaseModel):
     return_candidates: bool = True
     debug: bool = False
 
+class RecommendRequest(CodingRequest):
+    return_candidates: bool = False
+    include_retrieval: bool = False
+    include_sources: bool = False
+
+
 class MedicalExtractRequest(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
 

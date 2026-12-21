@@ -79,7 +79,7 @@ def test_explicit_extract_endpoint_remains_available(settings, repo, monkeypatch
     monkeypatch.setattr(services.medical_extractor, 'extract',
                         lambda *args: MedicalExtraction(disease=['2型糖尿病'], operation=[]))
     with TestClient(create_app(settings, services)) as client:
-        response = client.post('/api/v1/coding/extract', headers={'X-API-Key': 'user'},
+        response = client.post('/icdcoding/extract', headers={'X-API-Key': 'user'},
                                json={'text': '2型糖尿病'})
     assert response.status_code == 200
     assert response.json() == {'disease': ['2型糖尿病'], 'operation': []}

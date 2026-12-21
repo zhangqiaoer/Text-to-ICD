@@ -57,7 +57,7 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
     with TestClient(create_app(settings, services)) as client:
         monkeypatch.setattr(services.coding, 'retrieval', Retrieval())
         monkeypatch.setattr(services.coding, 'llm', LLM())
-        result = client.post(f'/api/v1/coding/{route}', headers={'X-API-Key': 'user'},
+        result = client.post(f'/icdcoding/{route}', headers={'X-API-Key': 'user'},
                              json=CodingRequest(text=query).model_dump())
     assert result.status_code == 200, result.text
     response = result.json()
@@ -71,9 +71,9 @@ def test_unified_recall_and_selection(settings, repo, query, expected, route, mo
         assert not any(call[:2] == ('search', '2型糖尿病') for call in calls)
     assert ('exact', normalize(query).rstrip('。'), 'disease') in calls
     assert [r['clinical']['code'] for r in response['results']] == expected
-    assert response['results'][0]['source_text'] == query.split('；')[0].rstrip('。')
+    assert response['results'][0]['source_texts'][0] == query.split('；')[0].rstrip('。')
     if len(expected) > 1:
-        assert response['results'][1]['input_text'] == '胆囊相关手术'
+        assert response['results'][1]['source_texts'][0] == '胆囊相关手术'
 
 
 def test_unified_caps_fragments_and_limits_whole_candidates_only_for_llm(settings, repo):

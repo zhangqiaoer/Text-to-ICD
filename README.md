@@ -163,10 +163,10 @@ milvus:
 
 | 接口 | 功能 |
 |---|---|
-| `POST /api/v1/coding/recommend` | 单次、多目标推荐 |
-| `POST /api/v1/coding/search` | 混合召回，可重排，不调用 LLM |
-| `POST /api/v1/coding/batch` | 有数量上限、逐条失败隔离 |
-| `GET /api/v1/coding/{kind}/{code}?source_version=...` | 临床精确查询和原始医保映射 |
+| `POST /icdcoding/recommend` | 单次、多目标推荐 |
+| `POST /icdcoding/search` | 混合召回，可重排，不调用 LLM |
+| `POST /icdcoding/batch` | 有数量上限、逐条失败隔离 |
+| `GET /icdcoding/{kind}/{code}?source_version=...` | 临床精确查询和原始医保映射 |
 | `POST /api/v1/data/import` | 路径受限的后台导入，返回任务 ID |
 | `POST /api/v1/data/rebuild` | 后台索引构建，返回任务 ID |
 | `GET /api/v1/data/tasks/{id}` | queued/running/completed/failed/interrupted |
@@ -179,7 +179,7 @@ PowerShell 请求示例：
 
 ```powershell
 $body = @{text='腹腔镜胆囊切除术';coding_type='procedure';top_k=5;enable_rerank=$true;enable_llm=$false;debug=$true} | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8006/api/v1/coding/recommend -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8006/icdcoding/recommend -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
 ```
 
 若启用普通鉴权，加 `-Headers @{'X-API-Key'=$env:API_KEY}`。状态至少区分 recommended、need_review、no_match；不可恢复异常返回标准 `error.code/message`。可恢复模型失败返回 HTTP 200、顶层 degraded 和明确 warnings，不掩盖依赖失败。`GET models/status` 不是只检查配置值，LLM 未配置会显示 unavailable。

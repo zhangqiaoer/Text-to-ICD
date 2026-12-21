@@ -2,25 +2,28 @@ import time
 from fastapi import APIRouter,Depends,Request
 from app.core.security import user_access
 from app.core.errors import ServiceError
-from app.models.schemas import CodingRequest,BatchRequest,CodingType,MedicalExtractRequest
+from app.models.schemas import CodingRequest,BatchRequest,CodingType,MedicalExtractRequest,RecommendRequest
 from app.services.mapping import resolve_mapping
+from app.api.recommend_response import recommend_response
 
-router=APIRouter(prefix='/api/v1/coding',dependencies=[Depends(user_access)])
+router=APIRouter(prefix='/icdcoding',dependencies=[Depends(user_access)])
 
-def execute(s,body,rid,search_only=False):
+def execute(s,body,rid,search_only=False,compact=False):
     started=time.perf_counter()
     with s.data_lock.read():
         wait_ms=(time.perf_counter()-started)*1000
         result=s.coding.run(body,rid,search_only=search_only)
+        if compact:
+            result = recommend_response(result, body, s.meta)
     if body.debug:
         result['timings']['data_lock_wait_ms']=round(wait_ms,3)
         result['timings']['request_total_ms']=round((time.perf_counter()-started)*1000,3)
     return result
 
 @router.post('/recommend')
-def recommend(body:CodingRequest,request:Request):
+def recommend(body:RecommendRequest,request:Request):
     s=request.app.state.services
-    return execute(s,body,request.state.request_id)
+    return execute(s,body,request.state.request_id,compact=True)
 
 def extraction_output(extracted):
     output = extracted.model_dump()
@@ -38,7 +41,7 @@ def extract_medical_terms(body:MedicalExtractRequest,request:Request):
     return extraction_output(s.medical_extractor.extract(body.text,s.settings.api['max_targets']))
 
 @router.post('/recommend-extracted')
-def recommend_extracted(body:CodingRequest,request:Request):
+def recommend_extracted(body:RecommendRequest,request:Request):
     return recommend(body,request)
 
 @router.post('/search')

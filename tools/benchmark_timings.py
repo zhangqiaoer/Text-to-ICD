@@ -48,7 +48,7 @@ def main():
         if args.llm: cases.append(('llm_mixed_warm','2型糖尿病，腹腔镜胆囊切除术','auto',True))
         for name,text,kind,llm in cases:
             before_llm=len(llm_requests)
-            response=client.post('/api/v1/coding/recommend',headers=headers,json={
+            response=client.post('/icdcoding/recommend',headers=headers,json={
                 'text':text,'coding_type':kind,'enable_llm':llm,'enable_rerank':True,'debug':True})
             response.raise_for_status()
             data=response.json()

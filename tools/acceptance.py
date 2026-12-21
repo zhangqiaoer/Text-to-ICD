@@ -29,7 +29,7 @@ def main():
         headers={'X-API-Key':settings.security['api_key']}
         report['models']=client.get('/api/v1/models/status',headers=headers).json()
         for text,kind in [('2型糖尿病伴肾脏并发症','disease'),('腹腔镜胆囊切除术','procedure'),('2型糖尿病；腹腔镜胆囊切除术','auto')]:
-            r=client.post('/api/v1/coding/recommend',headers=headers,json={'text':text,'coding_type':kind,'enable_llm':False,'debug':True})
+            r=client.post('/icdcoding/recommend',headers=headers,json={'text':text,'coding_type':kind,'enable_llm':False,'debug':True,'return_candidates':True})
             assert r.status_code==200,r.text
             data=r.json()
             assert all(x.get('candidates') for x in data['results'])

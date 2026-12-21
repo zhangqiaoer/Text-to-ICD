@@ -42,7 +42,7 @@ def timing_view(data,client_ms):
                     add('阶段细分',name,title,stages[child],value,'占所属分支耗时，已包含于父阶段')
         aggregate['reranker_ms']=aggregate.get('reranker_ms',0)+stages.get('reranker_ms',0)
     for i,result in enumerate(data.get('results',[]),1):
-        name=f"{i}. {result['input_text'][:60]}"
+        name=f"{i}. {(' / '.join(result.get('source_texts', [])) or result.get('input_text', ''))[:60]}"
         stages=result.get('timings',{})
         duration=stages.get('target_total_ms')
         add('结果总计',name,'结果映射与组装',duration,None,'共享检索和批量 LLM 单独计时，不在每条结果中重复')

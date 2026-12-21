@@ -49,7 +49,7 @@ def status_view(results):
     for result in results:
         status=(result.get('recommendation') or {}).get('status','')
         label,style=labels.get(status,('未知状态','neutral'))
-        name=escape(str(result.get('search_term') or result.get('input_text') or '未命名目标'))
+        name=escape(str(result.get('search_term') or ' / '.join(result['source_texts']) or '未命名目标'))
         items.append(f'<span class="icd-status-item">{name} <span class="icd-badge icd-badge-{style}">{label}</span></span>')
     return '<div class="icd-status-list">'+''.join(items)+'</div>'
 
@@ -72,9 +72,9 @@ def display_clinical_code(code, code_field):
 
 def recommend(text, kind="auto", k=5, rerank=True, llm=True):
     started=time.perf_counter()
-    endpoint='/api/v1/coding/recommend'
+    endpoint='/icdcoding/recommend'
     try:
-        data=api('POST',endpoint,{'text':text,'coding_type':kind,'top_k':int(k),'enable_rerank':rerank,'enable_llm':llm,'debug':True})
+        data=api('POST',endpoint,{'text':text,'coding_type':kind,'top_k':int(k),'enable_rerank':rerank,'enable_llm':llm,'debug':True,'return_candidates':True,'include_retrieval':True})
     except Exception as exc:
         message=str(exc) if isinstance(exc, gr.Error) else '请求失败，请检查 API 服务和模型状态。'
         return [],[],message,[],'',{},'<span class="icd-badge icd-badge-error">请求失败</span>'
@@ -82,10 +82,8 @@ def recommend(text, kind="auto", k=5, rerank=True, llm=True):
     rows,candidates=[],[]
     for r in data['results']:
         c,i,rec=r['clinical'] or {},r['insurance'],r['recommendation']
-        original=r.get('source_text') or r.get('original_text')
-        if not original:
-            original=r['input_text']
-        display_original = '<br>'.join(escape(str(t)).replace('\n', '<br>') for t in (r.get('source_texts') or [original]))
+        original = '\n'.join(r['source_texts'])
+        display_original = escape(original).replace('\n', '<br>')
         rows.append([display_original,r['coding_type'],display_clinical_code(c.get('code'), c.get('code_field')),c.get('name'),i['code'],i['name'],table_status(i['mapping_status'],'mapping'),table_status(rec['status'],'recommendation'),rec['reason']])
         for candidate in r.get('candidates',[]):
             insurance=candidate.get('insurance',{})
