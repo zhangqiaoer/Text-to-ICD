@@ -1,266 +1,203 @@
-# 疾病与手术智能编码系统
+# Text-to-ICD 疾病与手术智能编码系统
 
-基于湖北编码库的临床编码检索与医保精确映射。Python 3.11/3.12、FastAPI、SQLite、Milvus Lite/Server、中文 BM25、RRF、BGE-M3、BGE Reranker、OpenAI 兼容 LLM、Gradio。模型默认通过外部 HTTP 服务调用，无须下载大模型权重。
+基于湖北 2.0 编码库（**35,725 条疾病 + 13,664 条手术及操作，共 49,389 条**）构建的临床文本 → ICD 编码推荐与医保精确映射服务。
 
-## Windows 从零启动
+技术栈：Python 3.12、FastAPI、SQLite、Milvus Lite/Server、中文 BM25、RRF、BGE-M3、BGE Reranker、OpenAI 兼容 LLM、Gradio。模型默认通过外部 HTTP 服务调用，应用镜像只含运行环境，不打包业务代码与权重。
 
-在项目目录执行（推荐 Python 3.12，独立虚拟环境，不继承其他环境的原生库）：
+本地入口：启动服务后打开 [Gradio 页面](http://127.0.0.1:17860) · [Swagger 接口文档](http://127.0.0.1:8006/docs) · [健康检查](http://127.0.0.1:8006/api/v1/health)。
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+---
+
+## 项目目录结构
+
+```text
+Text-to-ICD/
+├── Dockerfile                                # 纯运行环境镜像（不打包业务代码）
+├── docker-compose.yml                        # API + Gradio 双服务编排（代码/配置只读挂载，数据/日志持久化）
+├── docker_start.sh                           # 便携启动/迁移脚本（build/save/load/up/restart/down/status/logs）
+├── requirements.txt                          # 运行时 Python 依赖清单
+├── config/
+│   ├── config.example.yaml                   # 模型、检索、Milvus 与服务配置模板
+│   └── config.yaml                           # 实际运行配置
+├── app/
+│   ├── main.py                               # FastAPI 应用工厂：中间件、异常捕获、生命周期与路由注册
+│   ├── api/
+│   │   ├── coding.py                         # /icdcoding/* 编码推荐、术语抽取、检索、批量与精确查码路由
+│   │   ├── recommend_response.py             # 将内部编码结果投影为前端精简响应契约
+│   │   ├── data.py                           # /api/v1/data/* Excel 导入、索引重建、任务与统计路由
+│   │   └── health.py                         # /api/v1/health 存活检查与外部模型可用性探测
+│   ├── core/
+│   │   ├── config.py                         # YAML 与环境变量配置加载
+│   │   ├── errors.py                         # 统一 ServiceError 业务异常
+│   │   ├── locking.py                        # 写者优先读写锁（读并发、导入独占）
+│   │   ├── logging.py                        # JSONL 结构化日志、request_id 与耗时统计
+│   │   └── security.py                       # X-API-Key / X-Admin-Key 分级鉴权
+│   ├── models/
+│   │   └── schemas.py                        # 请求体、选码目标与 LLM 六字段决策 Pydantic 模型
+│   ├── prompts/
+│   │   └── coding_prompt.py                  # LLM 选码系统提示词
+│   ├── repositories/
+│   │   ├── metadata.py                       # SQLite 元数据、医保映射、版本转换与任务持久化
+│   │   └── milvus.py                         # Milvus Lite/Server 向量索引管理与召回
+│   └── services/
+│       ├── container.py                      # 应用级依赖容器（Services）
+│       ├── coding.py                         # 核心编码编排器：7 阶段端到端推荐与检索
+│       ├── retrieval.py                      # 混合检索：精确查码 + BM25 + 向量 + RRF + Rerank
+│       ├── fusion.py                         # 多路召回 RRF 融合算法
+│       ├── mapping.py                        # 临床/医保编码映射解析与审核规则判定
+│       ├── rules.py                          # 本地编码策略扩展点
+│       ├── text.py                           # 文本规范化、目标分段、相邻片段组合与证据校验
+│       ├── lab_result.py                     # 检验/检查结果保守等价与冲突校验
+│       ├── model_client.py                   # 公共 HTTP 模型客户端基类 + batched/ordered_batch_items 工具
+│       ├── embedding.py                      # 向量化服务封装（远程 HTTP / 本地 SentenceTransformer）
+│       ├── reranker.py                       # 重排序服务封装（远程 HTTP / 本地 CrossEncoder）
+│       ├── llm.py                            # LLM 批量结构化选码服务封装
+│       ├── llm_medical_extractor.py          # 基于 LLM 的医疗术语抽取服务（独立接口保留备用）
+│       ├── llm_request_log.py                # 可选 LLM 载荷审计日志（自动脱敏密钥）
+│       ├── importer.py                       # Excel 编码库与跨版本映射表原子导入器
+│       └── tasks.py                          # 后台单并发异步任务管理器
+├── frontend/
+│   ├── gradio_app.py                         # Gradio 交互测试页面
+│   ├── styles.css                            # 页面样式
+│   └── timings.py                            # 前端阶段耗时展示工具
+├── tools/
+│   ├── run_api.py                            # Uvicorn 启动入口
+│   ├── import_excel.py                       # CLI 导入 Excel 编码库
+│   ├── build_database.py                     # CLI 构建全量检索/向量索引
+│   ├── validate_database.py                  # CLI 校验数据库与索引完整性
+│   ├── acceptance.py                         # 端到端验收脚本
+│   └── benchmark_timings.py                  # 接口耗时基准测试
+└── docs/
+    └── Text-To-ICD.md                        # 前端联调接口说明文档
 ```
 
-编辑 `.env`，将 `ADMIN_API_KEY` 改为自己的管理密钥。可另外设置普通 `API_KEY`。首次不启用 LLM 也可检索。不要将密钥提交到 Git。
+---
 
-```powershell
-# 终端一：自动载入 .env，启动 API
-.\start_api.ps1
+## 前端展示页面（Gradio）
+
+启动 `ui` 服务后访问 `http://<服务器IP>:17860`（Medicaltrain 映射端口为 `8103`）：
+
+- **单框输入**：粘贴一段包含一个或多个诊断/手术的临床文本（支持疾病与手术混合描述）。
+- **结果表展示**：
+  - **原始文本**：同一诊断被多个片段命中时按记录 ID 自动去重，在同一行内并列展示所有关联原文片段与选码依据。
+  - **类型**：`disease`（疾病） / `procedure`（手术及操作）。
+  - **临床编码**：有主码且存在不同附加码时展示为 `clinical_code+additional_code`；仅有附加码时标注为附加码并进入人工审核。
+  - **医保对应码与状态**：展示精确映射结果（`mapped` / `missing` / `conflict`）及可选映射项。
+  - **推荐状态与理由**：`recommended`（直接推荐）、`need_review`（需人工复核）、`no_match` / `no_target`，附 LLM 选码依据及缺失信息提示。
+- **调试与耗时信息**：支持查看各阶段耗时（文本处理、混合召回、重排、LLM 选码、医保映射）。
+
+---
+
+## 术语抽取思路（保留备用模块）
+
+项目内保留了独立的 LLM 医疗术语抽取模块 `app/services/llm_medical_extractor.py`（对外接口 `POST /icdcoding/extract`），与当前主推荐链路的**确定性规则分段**相互解耦，可按业务需要切换或组合使用：
+
+1. **当前主推荐链路（`POST /icdcoding/recommend`）**：
+   - 使用 `text.py` 的本地确定性规则进行目标分段与相邻片段组合（零 LLM 预处理延迟）。
+   - 对精确命中且无歧义的标准名称/临床编码直接直通返回，其余片段进入混合召回与 LLM 选码。
+2. **LLM 术语抽取链路（`POST /icdcoding/extract`）**：
+   - 直接将原始病历文本交给 LLM，抽取原文中的疾病/手术术语及其对应原文连续证据片段（`terms`）。
+   - 对无法在原文中验证连续出处的输出放入 `unverified`，不做无依据猜测或改写。
+   - 保留独立模块与路由，方便后续在长病历、口语化描述或自由文本场景下先抽术语再编码。
+3. **检验/检查结果保守等价校验（`lab_result.py`）**：
+   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），防止将分级结果 `(++)` 或「未见……阳性」误判为阳性断言。
+   - 原文与候选名称在相同检验项目上存在显式冲突时直接过滤（例如「未做细菌学检查」与「痰培养阳性」互斥）。
+
+---
+
+## 核心编码与检索流程
+
+```mermaid
+flowchart TD
+    A[输入临床文本] --> B[文本规范化与规则分段]
+    B --> C{全文唯一精确命中?}
+    C -- 是 --> D[直通返回编码与医保映射]
+    C -- 否 --> E[全文召回 + 逐片段精确/BM25/向量检索]
+    E --> F[RRF 融合 + Rerank 重排 + 检验结果冲突过滤]
+    F --> G[片段轮询配额 + 全文补选池构建上限 40 条]
+    G --> H[LLM 批量选码与短 ID 映射]
+    H --> I[跨片段连续原文证据校验 / 单条失败隔离]
+    I --> J[医保精确映射与审核规则判定]
+    J --> K[同一疾病按记录 ID 合并去重并返回]
 ```
 
-若本机策略禁止脚本，可在当前 PowerShell 会话执行 `Set-ExecutionPolicy -Scope Process Bypass`，或手动设置环境变量后执行 `.\.venv\Scripts\python.exe -m tools.run_api`。配置中的 API 默认绑定 `127.0.0.1:8006`，通过 `API_HOST` / `API_PORT` 可覆盖。
+---
 
-```powershell
-# 终端二：CLI 通过运行中的 API 导入，不直接打开 Lite 数据库
-$env:ADMIN_API_KEY='与 .env 中的值一致'
-.\.venv\Scripts\python.exe -m tools.import_excel 'data/湖北2.0版ICD编码库（完整库+映射表）.xlsx' --version 湖北2.0
-.\.venv\Scripts\python.exe -m tools.build_database --version 湖北2.0
-# 若设置普通 API_KEY，在此终端也须设置
-.\.venv\Scripts\python.exe -m tools.validate_database
-.\start_ui.ps1
-```
+## 核心接口概览
 
-打开 API 文档 [http://127.0.0.1:8006/docs](http://127.0.0.1:8006/docs) 和测试页面 [http://127.0.0.1:17860](http://127.0.0.1:17860)。在页面输入“2型糖尿病伴肾脏并发症”或“腹腔镜胆囊切除术”，选择类型，点击编码推荐。BM25 与倒排索引在 API 启动时预建，查询不建索引。未配置 LLM 时关闭 LLM，查看候选及待审核状态；配置 LLM 后再启用完整推荐。
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/icdcoding/recommend` | `POST` | 主推荐接口（精简响应契约），返回临床编码、医保映射、原文依据与审核状态 |
+| `/icdcoding/extract` | `POST` | 医疗术语抽取接口（保留备用），提取术语与原文证据 |
+| `/icdcoding/search` | `POST` | 纯候选检索接口，不调用 LLM 选码 |
+| `/icdcoding/batch` | `POST` | 批量编码接口，单条失败隔离 |
+| `/icdcoding/{kind}/{code}` | `GET` | 精确查码与医保映射查询 |
+| `/api/v1/health` | `GET` | 服务存活检查（仅检查 SQLite） |
+| `/api/v1/models/status` | `GET` | 逐项探测 Embedding / Reranker / LLM 可用性 |
+| `/api/v1/data/*` | `POST`/`GET` | 管理接口：Excel 导入、索引重建、任务查询与统计 |
 
-## Linux 从零启动
+调用示例：
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-cp .env.example .env
-# 编辑 .env 后，在终端一运行
-bash start_api.sh
+curl -X POST 'http://127.0.0.1:8006/icdcoding/recommend' \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "患者诊断为鼻中隔偏曲、鼻息肉"}'
 ```
 
-另一个终端：
+更多字段说明见 [docs/Text-To-ICD.md](docs/Text-To-ICD.md)。
+
+---
+
+## 快速启动
+
+### 方式一：便携式 Docker Compose 部署（推荐）
+
+镜像仅包含 Python 运行环境，业务代码与配置通过 `volumes` 只读挂载，数据库 `data/` 与日志 `logs/` 读写挂载。**更新数据库或业务代码无需重新构建镜像。**
 
 ```bash
-set -a
-source .env
-set +a
-.venv/bin/python -m tools.import_excel 'data/湖北2.0版ICD编码库（完整库+映射表）.xlsx' --version 湖北2.0
-.venv/bin/python -m tools.build_database --version 湖北2.0
-.venv/bin/python -m tools.validate_database
-bash start_ui.sh
+# 1. 构建纯运行环境镜像（离线环境可先 docker load 基础镜像后传 BASE_IMAGE）
+PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple docker compose build
+
+# 2. 启动 API 与 Gradio 页面
+docker compose up -d
+
+# 3. 常用运维
+docker compose ps
+docker compose logs -f
+docker compose down
 ```
 
-## 模型与配置
+如需迁移到新机器，可使用封装脚本导出/导入镜像：
 
-将 `config/config.example.yaml` 复制为 `config/config.yaml`，填写模型及 Milvus 参数，使用环境变量提供密钥。所有相对路径相对于项目根目录，`ICD_CONFIG` 可指向另一份 YAML。修改配置后重启 API 进程。
+```bash
+bash docker_start.sh save   # 导出 icd-coding-system-env.tar
+# 将代码目录 + docker-compose.yml + docker_start.sh + 镜像 tar 复制到新机器后：
+bash docker_start.sh up
+```
 
-默认已填入提供的两个服务：
+端口可通过 `.env` 中的 `API_PORT`（默认 `8006`）和 `UI_PORT`（默认 `17860`）覆盖。
 
-| 能力 | 地址 | 模型 |
-|---|---|---|
+### 方式二：本地虚拟环境启动（Linux）
+
+```bash
+cd /home/zhangyuan/mywork/Text-to-ICD/icd10-icd9cm3-rag
+set -a; [ -f .env ] && source .env; set +a
+
+# 启动 API（开放内网访问）
+API_HOST=0.0.0.0 nohup .venv-linux/bin/python -m tools.run_api > logs/api.log 2>&1 &
+
+# 启动 Gradio 页面（开放内网访问）
+GRADIO_SERVER_NAME=0.0.0.0 nohup .venv-linux/bin/python -m frontend.gradio_app > logs/ui.log 2>&1 &
+```
+
+### 模型服务配置
+
+在 `config/config.yaml` 中配置三类外部模型服务：
+
+| 能力 | 默认地址 | 默认模型 |
+| --- | --- | --- |
 | Embedding | `http://172.16.40.32:8001/v1` | `BW-Med-bge-m3` |
 | Reranker | `http://172.16.40.32:8102/v1/rerank` | `BW-Med-bge-reranker-v2-m3` |
 | LLM | `https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen3.8-27b` |
 
-密钥分别直接填写 `embedding.api_key`、`reranker.api_key`、`llm.api_key`，留空表示不发送认证头。模型名称使用各节的 `model`，地址使用 `base_url`；HTTP 超时、重试、批大小也在同一节修改。HTTP 客户端关闭环境代理继承，适合内网服务。Embedding 适配器接受 OpenAI 的 `data[index,embedding]`；Reranker 独立适配 `results[index,relevance_score]`，其 base_url 填写完整端点。其他厂商若响应不同，应增加适配器。
-
-直接编辑 YAML 示例（密钥换成实际值，不需要修改 `.env`）：
-
-```yaml
-llm:
-  provider: openai_compatible
-  base_url: https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-  model: qwen3.8-27b
-  api_key: "在此填写有效密钥"
-embedding:
-  provider: openai_compatible
-  base_url: http://172.16.40.32:8001/v1
-  model: BW-Med-bge-m3
-  api_key: ""
-reranker:
-  provider: http
-  base_url: http://172.16.40.32:8102/v1/rerank
-  model: BW-Med-bge-reranker-v2-m3
-  api_key: ""
-```
-
-直接填写的 YAML 值不会被同名环境变量或旧 `.env` 中的模型设置覆盖。仅当你主动把某字段写成 `${VARIABLE}` 时，才读取环境变量；这种可选写法继续兼容 LLM_* / LOCAL_* 别名。`.env` 默认仅用于 API 管理鉴权等运行设置，API 自身不自动加载它。密钥必须是真实有效值。
-
-LLM 请求按 OpenAI 兼容格式配置：`response_format` 填写对象，例如 `{type: json_object}` 或 `{type: json_schema}`；后者未填写 schema 时由程序自动生成批量编码 Schema。text 使用 `{type: text}`，新配置的 null 表示不发送格式约束。即使选择 text/null，医学编码提示词仍要求 JSON，程序仍执行候选和证据校验，无法解析时返回待审核候选。
-
-厂商扩展参数统一写在 `llm.extra_body`，与 OpenAI SDK 参数结构一致，例如 `extra_body: {enable_thinking: false}`；发送 HTTP 时展开到请求体顶层，不会把 extra_body 作为嵌套字段发送。其他服务可直接填写 `extra_body.chat_template_kwargs.enable_thinking` 等所需结构。标准 model/messages/temperature/max_tokens/response_format 由对应顶层字段控制。思考参数和回复格式能否组合取决于具体服务。旧 structured_output、enable_thinking、thinking_parameter、model_params 继续兼容，但新配置无需填写这些重复开关。参考 [千问思考模式](https://platform.qianwenai.com/docs/developer-guides/text-generation/thinking)、[千问结构化输出](https://help.aliyun.com/zh/model-studio/qwen-structured-output)。
-
-每个编码请求在检索后最多调用一次 LLM，JSON 无效、超时或服务异常也不自动追加 LLM 请求。Embedding / Reranker 继续按各自 max_retries 配置重试；LLM 的历史 max_retries 字段保留兼容但不用于批量选码。额外参数填入 llm.extra_body，允许任意嵌套厂商参数。未配置的服务会明确报告 model_not_configured，不会伪造模型成功。
-
-本地模型可执行 `pip install -r requirements-local-models.txt`，将 `embedding.provider` / `reranker.provider` 改为 `local`，`model` 改为已下载的完整模型目录。Embedding 使用 SentenceTransformer，Reranker 使用 CrossEncoder；本地权重不会放进应用镜像。离线环境必须准备完整模型快照。
-
-## 数据契约与来源
-
-Excel 自动定位表头，读取四张中文工作表。完整库与新增跨版本映射分别存储：
-
-- `records`：临床原始编码、名称、附加码、医保码及名称、备注、类型、版本、稳定内容 ID。
-- `origins`：原文件路径、文件 SHA256、工作表及 Excel 行号；完全相同记录去重但保留所有来源。
-- `version_maps`：新增编码到 2.0 疾病/3.0 手术版本的独立转换记录，不参与医保映射。
-- `manifests`：发布的向量代次、模型指纹、数据指纹、维度和记录数。
-- `tasks`：后台导入、构建状态与结果；进程重启将未结束任务标为 interrupted。
-
-所有编码都以 TEXT 保存。保留字符编码中的前导零、后缀及组合码；明确数字格式按原格式恢复。无可靠格式的 General 数值型编码拒绝导入，不猜测补零。导入失败时整个事务不提交；报告给出表、行和失败原因。
-
-提供的工作簿存在主编码为空但附加码有值的行。默认 `data.missing_primary_code: use_additional_code` 使用附加码作为可检索标识，同时保存 `raw_clinical_code` 原值、`additional_code` 与 `code_field: additional_code`，报告逐行警告。此类记录不能自动确认，推荐强制 need_review。若希望严格禁止该兼容方式，改为 `reject`，修复 Excel 后重新导入。Excel 原文件不会被修改。
-
-导入模式：默认 incremental 更新当前文件的来源行，保留其他文件；同文件重复执行幂等。`--mode replace` 在成功解析后全量替换该来源版本，其他版本不受影响。同一类型、版本、编码有不同内容时保存多个 variant，精确查询返回全部，推荐及映射不会静默选中一个。医保映射缺失返回 missing，冲突返回 conflict，不使用语义相似度推断医保码。
-
-## 检索与推荐
-
-1. 保留原文及语义限定，规范化文本用于检索。可配置同义词和 jieba 用户词典。
-2. 检索前仅执行本地规则切分，不调用 LLM。开启 LLM 时，逗号可作为额外检索窗口，但参考组保留完整父段落和原文语境，不把检索窗口直接视为确诊目标；auto 同时收集疾病和手术参考。关闭 LLM 时保留原有规则切分及术式词类型判断。
-3. API 启动时为已有的类型/版本预建 BM25Plus（delta=0）、关键词倒排索引、名称索引及临床编码前缀树。查询仅对倒排/精确命中的文档调用 get_batch_scores，不使用 get_scores 全库评分；编码前缀树保留前导零、后缀、组合码及边界。BM25 与 Milvus Dense 通过复用线程池并行召回，按稳定记录 ID 做 RRF 融合。
-4. 唯一且无歧义的精确查询直接映射。其他片段在 Rerank 后最多保留 30 条，疾病与手术共享名额。全文与片段候选按记录 ID 去重，疾病与手术按各自排名轮流取，最多 40 条作为独立全文池送给 LLM。每条结果展示前 top_k 项。分数只用于排序，不能解释为准确率。模型未覆盖的独立原文段落返回待审核候选，不追加选码调用。
-5. LLM 输出的 reference_id 必须属于本次参考，类型与该组一致，candidate_id 必须是对应组可选的请求内短 ID，后端还原为稳定记录 ID 并校验对应片段的原文证据；医保字段不发送给 LLM，标准名称与医保映射由结构化库读取。提示词位于 app/prompts/coding_prompt.py 的 SYSTEM，联合选码位于 app/services/llm.py 的 decide_many。
-6. 否定、疑似、既往、计划等外层状态不影响术语匹配。编码限定不明、来源冲突、映射缺失、服务降级等会触发 need_review。默认规则偏保守，可在 `services/rules.py` 增补业务规则。它不是完整编码规范或医学合理性质控。
-7. 每个返回候选均附带 `insurance.code`、`insurance.name`、`insurance.mapping_status`，由该候选的稳定记录 ID 在 SQLite 中精确查询，关闭 LLM 也可查看。`mapping_sources` 提供来源，`clinical_conflict` / `mapping_variants` 展示冲突；映射缺失或冲突不猜测补码。Gradio 候选表同步显示医保编码、名称及映射状态。
-8. 候选映射仅在组装返回结果时附加，不进入 Embedding、Reranker 或 LLM 的候选输入。LLM 仍只选择临床编码，最终结果再从数据库精确读取标准名称和医保映射。
-9. 关闭 LLM 时，普通名称输入的顶层结果仍保持待审核、`clinical: null` 和 `insurance.mapping_status: not_selected`，候选的医保映射可直接查看；显式临床编码命中时可展示最终映射，但仍标 need_review。`return_candidates: false` 可关闭候选输出。
-
-Embedding 输入仅包含临床名称和附加信息，医保字段不进入语义向量。实际向量维度从服务返回值读取，同时校验配置、每个向量、Milvus Schema，不能沿用不同模型的旧索引。同名模型升级权重后应修改 `embedding.revision` 并重建。`retrieval.minimum_reranker_score` 默认 0.1，低于该阈值的选择强制待审核；该值适用于当前服务的分数尺度，更换原始 logit 分数服务时须重新校准或设 null。
-
-## 向量库与并发
-
-默认 Milvus Lite 3.x 文件型库（目录型持久化实现，路径仍可取 `.db`）。本项目锁定 PyMilvus 3.0.2 / Lite 3.2.2，使用显式 FLAT 索引，避免不同部署的 AUTOINDEX 行为差异。不要将历史 2.x Lite 文件直接交给 3.x；保留原文件，使用新路径重建。官方说明：[Milvus Lite](https://milvus.io/docs/milvus_lite.md)。
-
-API 使用一个进程并复用连接；UI、导入 CLI 和重建 CLI 均通过 API，不直接竞争 Lite 文件。并发编码请求使用读锁；数据导入/重建采用独占写入，期间相关查询等待，健康检查和任务状态查询仍可用。需要高并发或大规模在线重建时应改为远程 Milvus 并扩展任务队列和跨进程锁，当前不能直接增加 workers。
-
-重建采用新集合分代构建，写完并核对数量后发布；失败不替换旧代。incremental 模式会跳过未变化数据集，模型未变时复用旧代中同 ID 的向量，仅调用模型编码新增/变化记录，并在新代中剔除删除记录。`--full` 强制重新编码。原始数据、模型 URL/名称/维度或相似度配置变化时旧索引标 stale，禁止使用陈旧向量。
-
-远程配置示例：
-
-```yaml
-milvus:
-  mode: remote
-  local_path: data/milvus_icd.db
-  remote:
-    uri: http://milvus-host:19530
-    token: "在此填写 token，不需要认证时留空"
-    user: ""
-    password: ""
-    db_name: default
-    secure: false
-    timeout: 10
-  collection_prefix: icd
-  metric_type: COSINE
-```
-
-本地模式在同一配置节设置 `mode: local`，使用 `local_path` 指定持久化路径；远程模式设置 `mode: remote`，使用 `remote.uri` 指定服务地址、`token` 或 `user/password` 设置认证、`db_name` 设置数据库、`secure` 设置 TLS、`timeout` 设置连接超时。远程连接参数直接传给 MilvusClient。远程使用与客户端兼容的 Milvus Server；切换后须重建并核对数量。
-
-## API
-
-普通接口可配置 `X-API-Key`；管理接口必须配置独立 `ADMIN_API_KEY` 并使用 `X-Admin-Key`，未设置时管理接口禁用。health 为无认证存活探针。请求校验错误不回显病历或密钥。
-
-| 接口 | 功能 |
-|---|---|
-| `POST /icdcoding/recommend` | 单次、多目标推荐 |
-| `POST /icdcoding/search` | 混合召回，可重排，不调用 LLM |
-| `POST /icdcoding/batch` | 有数量上限、逐条失败隔离 |
-| `GET /icdcoding/{kind}/{code}?source_version=...` | 临床精确查询和原始医保映射 |
-| `POST /api/v1/data/import` | 路径受限的后台导入，返回任务 ID |
-| `POST /api/v1/data/rebuild` | 后台索引构建，返回任务 ID |
-| `GET /api/v1/data/tasks/{id}` | queued/running/completed/failed/interrupted |
-| `GET /api/v1/data/statistics` | 库数量、冲突、实际向量数量和状态 |
-| `GET /api/v1/data/version-mapping/{kind}/{code}` | 显式跨版本转换，需 source_version / target_version |
-| `GET /api/v1/models/status` | 真正调用三个服务检测能力 |
-| `GET /api/v1/health` | API 与元数据存活 |
-
-PowerShell 请求示例：
-
-```powershell
-$body = @{text='腹腔镜胆囊切除术';coding_type='procedure';top_k=5;enable_rerank=$true;enable_llm=$false;debug=$true} | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8006/icdcoding/recommend -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
-```
-
-若启用普通鉴权，加 `-Headers @{'X-API-Key'=$env:API_KEY}`。状态至少区分 recommended、need_review、no_match；不可恢复异常返回标准 `error.code/message`。可恢复模型失败返回 HTTP 200、顶层 degraded 和明确 warnings，不掩盖依赖失败。`GET models/status` 不是只检查配置值，LLM 未配置会显示 unavailable。
-
-## 日志
-
-Gradio 页面展示请求阶段、独立检索参考及每条结果映射的耗时。BM25/向量是并行分支，不能直接相加；一次性 LLM 只在请求层计时，不在每条结果中重复。debug=true 增加 retrievals 明细和结果 retrieval_reference_id 关联；timings.targets_total_ms 目前表示检索与映射合计，不含全局 llm_ms。BM25 建索引已移到启动/数据更新日志中，查询耗时不再包含它。优化结果和新计时口径见 `docs/检索与LLM优化说明.md`，历史基线见 `docs/耗时分析.md`。
-
-`logs/app.jsonl` 按天轮转，保留天数可配。统一 request_id 与阶段计时覆盖文本处理、Embedding、关键词、向量、重排、LLM、映射和总耗时。访问日志只记路由模板，不记原始 URL 编码值、病历、请求体或认证头。debug 响应向调用者返回分数及耗时，不把原文写入日志。任务 ID 用于串联后台操作。
-
-LLM 完整输入/原始输出日志由 `llm.request_logging` 单独控制，默认关闭；启用后默认写入 `logs/llm_io.jsonl`，不混入普通应用日志。示例（合并到现有 llm 配置节）：
-
-```yaml
-llm:
-  provider: openai_compatible
-  response_format:
-    type: json_object
-  extra_body:
-    enable_thinking: false
-  request_logging:
-    enabled: true
-    save_input: true
-    save_output: true
-    path: logs/llm_io.jsonl
-    retention_days: 14
-```
-
-save_input 保存实际发出的请求体，包括系统提示词、原文、临床检索参考与模型参数；save_output 保存模型服务完整 HTTP 响应文本，包括实际返回的 content、reasoning_content、usage 等，也保留 HTTP 错误或无法解析的响应。记录在解析与业务校验之前发生，以 request_id / call_id 关联。原文及检索内容不会自动脱敏；HTTP 认证头不记录，已知 API Key 与凭据字段会遮盖，因此含凭据的响应与原始字节可能存在脱敏差异。超时无响应时仅记录错误码，不伪造输出。
-
-日志按日轮转，保留份数由 retention_days 指定；相对路径从项目根目录解析。日志写入失败只在 app.jsonl 记 llm_io_log_failed 元数据，不把请求内容打印到 stderr，也不影响选码或触发额外模型调用。修改配置后重启 API。详细示例见 `docs/LLM请求与日志配置.md`。
-
-布尔开关统一填写 true 或 false，例如 `enabled: true`；`ture` 是拼写错误。启动前可执行 `.\.venv\Scripts\python.exe -m tools.run_api --check-config`，成功显示 Configuration OK。启动校验失败时会显示字段路径及填写提示，不回显配置中的密钥。
-
-## Docker Desktop / Linux Docker Engine
-
-```bash
-cp .env.example .env
-# 设置 ADMIN_API_KEY，填写模型配置；数据目录放入原始 Excel
-docker compose up --build -d --wait
-docker compose logs -f api
-# 在 API 容器内运行 HTTP CLI，仍由单一服务进程写库
-docker compose exec api python -m tools.import_excel 'data/湖北2.0版ICD编码库（完整库+映射表）.xlsx'
-docker compose exec api python -m tools.build_database
-docker compose exec api python -m tools.validate_database
-```
-
-Windows 使用 `Copy-Item .env.example .env`。API/UI 两个容器，只有 API 挂载并访问数据库；data/logs 持久化，config/models 只读挂载。单 API worker、健康检查、依赖启动和 restart 策略已配置。删除/重建容器保留宿主机目录。
-
-当前两个内网模型地址无需改成容器 localhost。若模型运行在宿主机，用 `host.docker.internal`；已提供 Linux host-gateway 映射。应用镜像不携带模型权重，GPU 模型可独立部署。API 容器内的 127.0.0.1 仅用于存活探针。
-
-离线环境：在同 OS/架构的联网机器用 `pip download -r requirements.txt -d wheels` 下载依赖，离线执行 `pip install --no-index --find-links wheels -r requirements.txt`。Docker 镜像在联网机器构建后 `docker save`，目标机器 `docker load`，再执行 `docker compose up -d --no-build`。无需外网下载模型，但仍须能访问配置的内网模型服务。
-
-## 测试及验收
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-# 真实模型接口测试
-$env:RUN_MODEL_INTEGRATION='1'
-$env:RUN_MILVUS_INTEGRATION='1'
-.\.venv\Scripts\python.exe -m pytest -q tests/test_integration.py
-# 完整真实 Excel -> 向量索引 -> 重排 -> API，执行前停止 API，避免 Lite 多进程访问
-.\.venv\Scripts\python.exe -m tools.acceptance
-```
-
-Linux 使用 `RUN_MODEL_INTEGRATION=1 RUN_MILVUS_INTEGRATION=1 .venv/bin/python -m pytest -q tests/test_integration.py`。Docker 测试额外设置 `RUN_DOCKER_INTEGRATION=1`，会真实 build/up 并留下服务便于检查，应在独立测试环境执行。默认单元测试使用 HTTP Mock 和内存向量适配器，不下载模型。
-
-测试覆盖 Excel 表头/双库/编码格式/空值/冲突/幂等/事务、精确医保映射、跨版本隔离、BM25、RRF、向量 Schema 与过期检测、重建失败回滚、Reranker、LLM JSON 与候选/证据校验、否定语境、API 鉴权/后台任务/批量隔离/重启恢复。真实验证结果见 `docs/验收记录.md`；未运行的依赖检查不会列为通过。
-
-## 排查
-
-- `WinError 10013`、回环超时：先检查进程监听、端口转发及网络权限，分别测试模型地址与健康接口，不要直接改防火墙或停用户进程。
-- 导入接口 404：检查目标 `/openapi.json` 是否包含 `/api/v1/data/import`。本机 8005 被模型服务占用，本工程默认改用 8006；CLI 和页面默认跟随 `api.host/port`，若曾设置 `API_BASE_URL` 则须同步修改。Docker 对外也映射 8006，容器内部仍使用 8005。
-- Milvus 协议字段不一致：检查 PyMilvus/Lite 版本，按本项目 requirements 创建干净 venv，避免继承历史 Conda 包。原生库崩溃不能靠 Python 异常处理恢复，可改用 Docker/Linux 或远程 Milvus。
-- `index_missing` / `index_stale` / Schema 不符：先导入，再重建；模型变化必须重建，不能伪造维度。
-- 导入失败：看任务 result.failures 的工作表、行号，数字格式不明时在原始数据副本中修复为准确文本后重试。
-- `task_busy`：已有写入任务，等待任务结束；重启中断的任务需主动重试。
-- `model_not_configured` / 401 / 超时：检查 `config/config.yaml` 中的 base_url、model、api_key、内网路由和超时；查看 models/status 的真实调用结果。只有字段主动使用 `${VARIABLE}` 时才检查对应环境变量。
-- `need_review`：查看 reason、warnings、variants 与 sources，不能视作自动确认病案编码。
-
-正式使用前需编码员审核与临床验证；当前不包含经验证的主诊断选择、DRG/DIP 或完整编码规范规则。
-
-BM25 启动时按类型/版本各构建一个内存索引，后续查询复用。导入成功后在数据写锁内仅刷新内容发生变化的数据集；重复导入不重复构建。若刷新失败则失效该版本快照并报告任务失败，避免继续提供旧 BM25 记录。直接修改 SQLite 不属于支持的更新入口，应使用导入 API。
-
-页面监听地址在 config/config.yaml 的 ui.host / ui.port 配置，当前默认 127.0.0.1:17860。显式设置 GRADIO_SERVER_NAME / GRADIO_SERVER_PORT 时优先使用环境变量。Docker 对外映射 17860，UI 容器内部仍为 7860。
+当 Embedding 或 Reranker 暂不可用时，系统会自动降级使用 BM25 召回并在响应中返回 `status: "degraded"` 与对应 `warnings`。
