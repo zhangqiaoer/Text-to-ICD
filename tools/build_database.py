@@ -1,3 +1,5 @@
+"""命令行工具：导入编码库 Excel 并构建全量检索/向量索引。"""
+
 import argparse
 from tools.client import submit
 

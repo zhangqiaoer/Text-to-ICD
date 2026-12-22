@@ -1,3 +1,5 @@
+"""命令行工具：校验元数据 SQLite 与向量索引完整性及统计信息。"""
+
 import os
 import json
 import httpx

@@ -1,3 +1,5 @@
+"""命令行/测试辅助客户端：封装对编码 API 服务的 HTTP 调用。"""
+
 import os
 import time
 import httpx

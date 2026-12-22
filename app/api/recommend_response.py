@@ -1,8 +1,10 @@
-"""Project internal coding results onto the frontend recommendation contract."""
+"""将内部编码结果投影为前端推荐接口精简响应契约。"""
+
 from collections import Counter
 
 
 def _insurance_options(insurance, variants):
+    """合并主医保映射与多版本变体映射为去重后的候选项列表。"""
     options = {}
     code, name = insurance.get('code'), insurance.get('name')
     if code:
@@ -15,6 +17,7 @@ def _insurance_options(insurance, variants):
 
 
 def _candidate(row, include_sources, debug):
+    """按开关裁剪单条候选记录的返回字段。"""
     keys = ('candidate_id', 'clinical_code', 'clinical_name', 'code_field', 'final_rank', 'insurance')
     if debug:
         keys += ('keyword_score', 'vector_score', 'rrf_rank', 'reranker_score')
@@ -25,6 +28,7 @@ def _candidate(row, include_sources, debug):
 
 
 def _clinical_response(clinical):
+    """格式化临床编码对象；当存在主码+附加码时拼接为 clinical_code+additional_code。"""
     if clinical is None:
         return None
     result = {key: clinical[key] for key in ('code', 'name', 'code_field', 'additional_code')}
@@ -37,6 +41,16 @@ def _clinical_response(clinical):
 
 
 def recommend_response(result, request, repository):
+    """将 CodingService.run() 的完整输出投影为前端推荐接口结构。
+
+    Args:
+        result: 内部编码服务返回字典。
+        request: RecommendRequest 请求对象（控制 candidates/retrieval/sources/debug 字段开关）。
+        repository: 元数据仓储对象，用于查询附加码关联表现名称与医保选项。
+
+    Returns:
+        精简后的响应字典（原位更新 results 与 counts）。
+    """
     rows = []
     for row in result['results']:
         clinical = row['clinical']
@@ -53,6 +67,7 @@ def recommend_response(result, request, repository):
             'related_manifestations': [],
             'warnings': row['warnings'],
         }
+        # 存在不同编码的附加码时，补充关联临床表现名称及医保映射选项
         if clinical and clinical['additional_code'] and clinical['additional_code'] != clinical['code']:
             code = clinical['additional_code']
             matches = repository.exact(row['coding_type'], code, row['source_version'])
@@ -69,13 +84,17 @@ def recommend_response(result, request, repository):
                 if candidate['candidate_id'] != row['candidate_id']
             ]
         if request.include_retrieval:
-            item.update({key: row[key] for key in ('search_term', 'match_method', 'retrieval_queries',
-                                                  'retrieval_reference_id') if key in row})
+            item.update({
+                key: row[key]
+                for key in ('search_term', 'match_method', 'retrieval_queries', 'retrieval_reference_id')
+                if key in row
+            })
         if request.include_sources:
             item['sources'] = row['sources']
         if request.debug and 'timings' in row:
             item['timings'] = row['timings']
         rows.append(item)
+
     counts = Counter(row['coding_type'] for row in rows if row['clinical'])
     result['counts'] = {kind: counts[kind] for kind in ('disease', 'procedure')}
     result['results'] = rows

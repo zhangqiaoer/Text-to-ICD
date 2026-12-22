@@ -1,3 +1,5 @@
+"""命令行工具：校验并导入 ICD 疾病/手术 Excel 编码表。"""
+
 import argparse
 from tools.client import submit
 

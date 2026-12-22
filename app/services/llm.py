@@ -1,3 +1,5 @@
+"""LLM 选码服务封装：支持批量结构化 JSON 决策、短 ID 映射、模式校验与健康探测。"""
+
 import json
 import copy
 from pydantic import BaseModel,ConfigDict,ValidationError

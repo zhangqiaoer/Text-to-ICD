@@ -1,3 +1,5 @@
+"""临床文本规范化、目标分段、相邻片段组合、相似度计算与证据连续性校验工具。"""
+
 import re
 import unicodedata
 from itertools import islice, product

@@ -1,34 +1,61 @@
 services:
   api:
-    build: .
-    image: icd-coding-system:1.0.0
-    ports: ["8006:8005"]
-    env_file: .env
+    image: ${ICD_IMAGE:-icd-coding-system:env}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    container_name: icd-coding-api
+    ports:
+      - "${API_PORT:-8006}:8005"
+    env_file:
+      - .env
     environment:
       ICD_CONFIG: /app/config/config.yaml
       API_BASE_URL: http://127.0.0.1:8005
     volumes:
+      # Code & config mounted read-only (not baked into image)
+      - ./app:/app/app:ro
+      - ./frontend:/app/frontend:ro
+      - ./tools:/app/tools:ro
+      - ./config:/app/config:ro
+      # Runtime data, logs, and optional local models
       - ./data:/app/data
       - ./logs:/app/logs
-      - ./config:/app/config:ro
       - ./models:/app/models:ro
-    extra_hosts: ["host.docker.internal:host-gateway"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/api/v1/health',timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/api/v1/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 15s
+
   ui:
-    image: icd-coding-system:1.0.0
+    image: ${ICD_IMAGE:-icd-coding-system:env}
+    container_name: icd-coding-ui
     command: ["python", "-m", "frontend.gradio_app"]
-    ports: ["17860:7860"]
-    env_file: .env
+    ports:
+      - "${UI_PORT:-17860}:7860"
+    env_file:
+      - .env
     environment:
+      ICD_CONFIG: /app/config/config.yaml
       API_BASE_URL: http://api:8005
       GRADIO_SERVER_NAME: 0.0.0.0
       GRADIO_SERVER_PORT: "7860"
       GRADIO_ANALYTICS_ENABLED: "False"
+    volumes:
+      - ./app:/app/app:ro
+      - ./frontend:/app/frontend:ro
+      - ./tools:/app/tools:ro
+      - ./config:/app/config:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       api:
         condition: service_healthy

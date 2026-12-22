@@ -1,3 +1,5 @@
+"""混合检索服务：结合 SQLite 精确查码、BM25 关键词检索、Milvus 向量召回、RRF 融合与 Rerank 重排。"""
+
 from app.services.text import normalize, numeric_name_key, numeric_query_variants
 from app.services.lab_result import result_name_key, binary_result_key
 import contextvars

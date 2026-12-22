@@ -1,3 +1,10 @@
+"""app/services/coding.py
+
+核心业务定位：ICD 疾病与手术智能编码主流程编排器。
+职责：串联文本规范化与分段、全文/逐片段精确匹配、混合召回与候选去重、
+LLM 批量选码、跨片段连续原文证据校验、医保映射解析以及诊断合并去重。
+"""
+
 import time
 import uuid
 import re
@@ -12,7 +19,14 @@ from app.services.rules import review_reasons
 MAX_LLM_WHOLE_CANDIDATES = 40
 
 def _unique_round_robin(batches):
-    """Keep the first record ID in round-robin rank order."""
+    """按轮询（round-robin）排名顺序合并多路候选并按记录 ID 去重。
+
+    Args:
+        batches: 多个已按相关性排序的候选列表。
+
+    Returns:
+        保留首次出现记录 ID 的去重候选列表。
+    """
     rows = {}
     for rank in range(max(map(len, batches), default=0)):
         for batch in batches:
@@ -23,7 +37,17 @@ def _unique_round_robin(batches):
 
 
 def _allocate_candidates(groups, whole_recall, exact_ids, reference_limit):
-    """Keep the highest ranked local records per fragment and all whole-only records."""
+    """为每个文本片段保留高排名局部候选，并构建仅存在于全文召回中的补选池。
+
+    Args:
+        groups: 按 reference_id 组织的参考组字典（原地更新其 candidates）。
+        whole_recall: 按编码类型组织的全文召回候选字典。
+        exact_ids: 已走精确命中直通的记录 ID 集合。
+        reference_limit: 单个片段保留的候选上限（在 auto 模式下由疾病和手术共享）。
+
+    Returns:
+        (总候选池数量, 去重轮询后的全文补选池列表) 二元组。
+    """
     open_groups_by_target = {}
     for group in groups.values():
         if group.get('match_method'):
@@ -52,6 +76,15 @@ def _allocate_candidates(groups, whole_recall, exact_ids, reference_limit):
 
 
 def _whole_candidates_for_group(group, whole_pool):
+    """为单个参考组筛选同编码类型且与检验结果不冲突的全文补选候选。
+
+    Args:
+        group: 单个参考组字典。
+        whole_pool: 全文补选池列表。
+
+    Returns:
+        适用于该参考组的全文补选候选列表。
+    """
     basis = group.get('source_span') or group['retrieval_query']
     check_results = group.get('check_lab_results')
     return [row for row in whole_pool if row['coding_type'] == group['coding_type']
@@ -59,10 +92,31 @@ def _whole_candidates_for_group(group, whole_pool):
 
 
 class CodingService:
+    """ICD 编码推荐与检索主服务，负责编排端到端编码流程并保证降级安全。"""
+
     def __init__(self,settings,metadata,retrieval,llm):
+        """初始化编码服务。
+
+        Args:
+            settings: 应用全局配置对象。
+            metadata: SQLite 元数据仓储。
+            retrieval: 混合检索服务。
+            llm: LLM 选码服务。
+        """
         self.settings,self.meta,self.retrieval,self.llm=settings,metadata,retrieval,llm
 
     def run(self,request,request_id=None,search_only=False):
+        """执行单次病历文本的疾病/手术编码推荐或纯候选检索流程。
+
+        Args:
+            request: CodingRequest 或 RecommendRequest 请求对象。
+            request_id: 请求跟踪 ID；缺省时自动生成 UUID。
+            search_only: 为 True 时仅执行检索与映射，不调用 LLM 选码。
+
+        Returns:
+            包含 request_id、status（success/degraded）、results、data_version、
+            processing_time_ms、warnings（及 debug 模式下的耗时与检索诊断字段）的字典。
+        """
         started=time.perf_counter()
         timings,warnings={},[]
         version=request.source_version or self.settings.data['source_version']
@@ -85,6 +139,7 @@ class CodingService:
                     if normalize(r['clinical_code']).lower() == key.lower()
                     or normalize(r['clinical_name']) == key]
 
+        # 阶段 1：文本规范化、规则分段与全文唯一精确命中判定
         with timed('text_processing',timings):
             text=normalize(request.text)
             if not text: raise ServiceError('empty_text','输入不可为空白',422)
@@ -120,6 +175,7 @@ class CodingService:
         groups={}
         exact_work=[]
         retrieval_piece_count=0
+        # 阶段 2：全文召回 + 逐片段精确查码、检验结果等价键与混合召回
         with timed('retrieval_total',timings):
             indexes = getattr(self.retrieval, 'cache', {})
             dictionaries = [indexes[k, version].names for k in kinds if (k, version) in indexes]
@@ -247,6 +303,7 @@ class CodingService:
                         groups[rid].update(check_lab_results=True,
                                            equivalent_ids={row['id'] for row in equivalent},
                                            equivalent_codes={row['clinical_code'] for row in equivalent})
+        # 阶段 3：片段内轮询配额分配与全文补选池（上限 MAX_LLM_WHOLE_CANDIDATES）构建
         candidate_pool_count = None
         whole_pool = []
         reference_limit = self.settings.retrieval['rerank_top_k']
@@ -270,6 +327,7 @@ class CodingService:
                 ]
         offered = {r['reference_id']: {c['id']: c for c in [*r['candidates'], *r['whole_candidates']]} for r in references}
         work=list(exact_work)
+        # 阶段 4：LLM 批量选码与跨片段连续原文证据校验（单条失败隔离）
         llm_completed=False
         if use_llm and references:
             try:
@@ -305,6 +363,7 @@ class CodingService:
                     warning['scope'] = 'llm_decision'
                 warnings.append(warning)
                 work=list(exact_work)
+        # 阶段 5：过滤已被实质选码覆盖的 no_match / no_target 弃权项，并对未覆盖段落兜底
         if recommend:
             substantive = {g['query_index'] for g, _, d in work if d.status != 'no_target'}
             selected_evidence = {(g['query_index'], evidence_key(d.evidence[0]).strip())
@@ -344,6 +403,7 @@ class CodingService:
             raise ServiceError('too_many_results','结果数量超过配置上限，请减少单次输入',422)
         work.sort(key=lambda item:item[0]['query_index'])
         results=[]
+        # 阶段 6：临床/医保映射解析、审核规则降级判定与单条结果组装
         with timed('mapping_total',timings):
             for group,input_text,decision in work:
                 start=time.perf_counter()
@@ -395,6 +455,7 @@ class CodingService:
                 stages['target_other_ms']=round(max(0,stages['target_total_ms']-stages.get('mapping_ms',0)-stages.get('candidate_mapping_ms',0)),3)
                 if request.debug: result['timings']=stages
                 results.append(result)
+        # 阶段 7：推荐模式下按疾病记录 ID 合并去重，并列保留所有关联原文片段与证据
         if recommend:
             merged = []
             diagnoses = {}
@@ -439,6 +500,15 @@ class CodingService:
         return response
 
     def public_candidate(self,row,debug):
+        """将内部候选记录转换为对外展示的候选字典，并附带医保映射及审核标记。
+
+        Args:
+            row: 内部候选记录字典。
+            debug: 为 True 时附加 keyword/vector/rrf/reranker 分数与来源字段。
+
+        Returns:
+            对外候选字典。
+        """
         keys=['id','coding_type','source_version','clinical_code','clinical_name','additional_code','raw_clinical_code','code_field','final_rank','exact_code','exact_name','retrieval_origins']
         if debug: keys+=['keyword_score','vector_score','rrf_score','rrf_rank','reranker_score','sources']
         candidate={k:row[k] for k in keys if k in row}

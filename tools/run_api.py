@@ -1,3 +1,5 @@
+"""API 服务启动入口：读取环境与配置后通过 Uvicorn 拉起 FastAPI 应用。"""
+
 import os
 import argparse
 import uvicorn

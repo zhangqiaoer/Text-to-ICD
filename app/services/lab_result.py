@@ -1,25 +1,40 @@
-"""Conservative lab-result equivalence for smart coding, not clinical inference."""
+"""智能编码中的检验/检查结果保守等价与冲突校验工具（不做临床推断）。"""
+
 import re
 
 from app.services.text import normalize
 
-# Restrict symbols to an immediately adjacent, identifiable test name. Bare
-# +/- and graded results such as (++) are not synonyms for a binary result.
+# 仅将 +/- 符号绑定到紧邻的可识别检验名称上；孤立符号或分级结果 (++) 不视为二元结果同义词
 _METHOD = r'(?:细菌学|组织病理学|组织学|病原学|病理学|病理)'
-_TEST = (rf'(?:痰(?:液)?(?:培养|镜检|涂片(?:检查)?)|(?:血|尿|粪便|组织|细菌|真菌|分泌物)培养|'
-         rf'{_METHOD}(?:(?:和|或|及|与){_METHOD})?(?:检查)?|'
-         r'培养|涂片(?:检查)?|核酸(?:检测|检查)?|抗体(?:检测|检查)?|抗原(?:检测|检查)?|检测|检查|试验)')
-_STATUS = re.compile(rf'(?P<before>未做|未行|未进行|没有做)\s*(?P<unperformed>{_TEST})|(?P<test>{_TEST})\s*(?:结果\s*)?[: ,]*\s*(?P<state>阳性|阴性|\(\s*[+\-−]\s*\)|未证实|(?:都|均)?(?:没做|未做|未行|未进行))')
+_TEST = (
+    rf'(?:痰(?:液)?(?:培养|镜检|涂片(?:检查)?)|(?:血|尿|粪便|组织|细菌|真菌|分泌物)培养|'
+    rf'{_METHOD}(?:(?:和|或|及|与){_METHOD})?(?:检查)?|'
+    r'培养|涂片(?:检查)?|核酸(?:检测|检查)?|抗体(?:检测|检查)?|抗原(?:检测|检查)?|检测|检查|试验)'
+)
+_STATUS = re.compile(
+    rf'(?P<before>未做|未行|未进行|没有做)\s*(?P<unperformed>{_TEST})|'
+    rf'(?P<test>{_TEST})\s*(?:结果\s*)?[: ,]*\s*'
+    r'(?P<state>阳性|阴性|\(\s*[+\-−]\s*\)|未证实|(?:都|均)?(?:没做|未做|未行|未进行))'
+)
 _AMBIGUOUS_PREFIX = re.compile(r'(?:非|不呈|未见|不是|疑似|可能|曾|既往)\s*$')
+_AMBIGUOUS_SUFFIXES = ('结果待定', '待定', '待排', '待确认', '不详', '或阴性', '或阳性', '率')
 
 
 def _matches(text):
+    """扫描文本中明确且无歧义的检验/检查结果表达式。
+
+    Args:
+        text: 归一化后的中文临床文本。
+
+    Yields:
+        (match, test_name, state) 三元组；state 取值为 positive/negative/unconfirmed/not_done。
+    """
     for match in _STATUS.finditer(text):
-        # e.g. “未见痰培养阳性” is not a positive test assertion.
+        # 例如「未见痰培养阳性」不是肯定性的阳性断言
         if _AMBIGUOUS_PREFIX.search(text[:match.start()]):
             continue
         suffix = text[match.end():]
-        if suffix.startswith(('结果待定', '待定', '待排', '待确认', '不详', '或阴性', '或阳性', '率')):
+        if suffix.startswith(_AMBIGUOUS_SUFFIXES):
             continue
         test = match['test'] or match['unperformed']
         value = re.sub(r'\s+', '', match['state'] or '')
@@ -35,7 +50,14 @@ def _matches(text):
 
 
 def result_name_key(value):
-    """Auxiliary whole-name lookup key; never used to alter a library record."""
+    """生成用于整名辅助精确检索的结果规范键（不修改编码库原始记录）。
+
+    Args:
+        value: 原始诊断或临床名称。
+
+    Returns:
+        规范化后的检索键字符串；若文本中不包含可改写的结果表达式则返回 None。
+    """
     text = normalize(value)
     matches = list(_matches(text))
     changed = False
@@ -54,10 +76,20 @@ def result_name_key(value):
 
 
 def binary_result_key(value):
-    """Normalize explicit binary test results while preserving the rest of the name."""
+    """仅规范化显式二元结果（阳性/阴性），保留名称其余部分。
+
+    Args:
+        value: 原始名称文本。
+
+    Returns:
+        规范化后的文本；无显式阳性/阴性匹配时返回 None。
+    """
     text = normalize(value)
-    matches = [(match, test, state) for match, test, state in _matches(text)
-               if state in ('positive', 'negative')]
+    matches = [
+        (match, test, state)
+        for match, test, state in _matches(text)
+        if state in ('positive', 'negative')
+    ]
     for match, test, state in reversed(matches):
         label = '阳性' if state == 'positive' else '阴性'
         text = text[:match.start()] + test + label + text[match.end():]
@@ -65,11 +97,11 @@ def binary_result_key(value):
 
 
 def _states(value):
+    """提取文本中各检验项目对应的结果状态集合。"""
     states = {}
     for _, test, state in _matches(normalize(value or '')):
         test = test.replace('痰液培养', '痰培养').removesuffix('检查') or '检查'
-        # An explicitly unperformed combined check supplies the status of each
-        # named method. Do not infer this for a positive/negative combined result.
+        # 联合检查明确「未做」时，拆分到每个子方法；但对联合阳性/阴性不做拆分推断
         methods = re.split(r'和|或|及|与', test) if state == 'not_done' else [test]
         for method in methods:
             states.setdefault(method, set()).add(state)
@@ -77,21 +109,40 @@ def _states(value):
 
 
 def result_conflicts(source, candidate):
-    """Reject differing explicit results for the same test; don't infer a result."""
+    """判断原文与候选名称在相同检验项目上是否存在显式结果冲突。
+
+    Args:
+        source: 原文片段。
+        candidate: 候选临床名称。
+
+    Returns:
+        True 表示存在冲突（应拒绝该候选），False 表示无显式冲突。
+    """
     left, right = _states(source), _states(candidate)
-    if any(len(left[test]) == len(right[test]) == 1 and left[test] != right[test]
-           for test in left.keys() & right.keys()):
+    if any(
+        len(left[test]) == len(right[test]) == 1 and left[test] != right[test]
+        for test in left.keys() & right.keys()
+    ):
         return True
-    # A recorded sputum culture/smear result conflicts with a qualifier that
-    # explicitly says bacteriological testing was not performed, and vice versa.
+
+    # 已有明确痰培养/镜检/涂片阴阳性结果时，与「未做细菌学检查」互斥
     def culture_vs_unperformed(result, unperformed):
         return unperformed.get('细菌学') == {'not_done'} and any(
             result.get(test) in ({'positive'}, {'negative'})
-            for test in ('痰培养', '痰镜检', '痰涂片'))
+            for test in ('痰培养', '痰镜检', '痰涂片')
+        )
+
     return culture_vs_unperformed(left, right) or culture_vs_unperformed(right, left)
 
 
 def result_not_preserved(source, term):
-    """Don't use a normalized rewrite that drops or changes a recognized result."""
-    left, right = _states(source), _states(term)
-    return left != right
+    """检查规范化改写是否丢失或篡改了原文中已识别的检验结果。
+
+    Args:
+        source: 原始文本。
+        term: 改写后的术语。
+
+    Returns:
+        True 表示结果状态未完整保留。
+    """
+    return _states(source) != _states(term)
