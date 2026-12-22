@@ -18,7 +18,7 @@ Text-to-ICD/
 ├── requirements.txt                          # 运行时 Python 依赖清单
 ├── config/
 │   ├── config.example.yaml                   # 模型、检索、Milvus 与服务配置模板
-│   └── config.yaml                           # 实际运行配置
+│   └── pku-logo.png                          # 页面徽标图片
 ├── app/
 │   ├── main.py                               # FastAPI 应用工厂：中间件、异常捕获、生命周期与路由注册
 │   ├── api/
@@ -33,7 +33,7 @@ Text-to-ICD/
 │   │   ├── logging.py                        # JSONL 结构化日志、request_id 与耗时统计
 │   │   └── security.py                       # X-API-Key / X-Admin-Key 分级鉴权
 │   ├── models/
-│   │   └── schemas.py                        # 请求体、选码目标与 LLM 六字段决策 Pydantic 模型
+│   │   └── schemas.py                        # 请求体、选码目标与 LLM 决策契约 Pydantic 模型
 │   ├── prompts/
 │   │   └── coding_prompt.py                  # LLM 选码系统提示词
 │   ├── repositories/
@@ -48,7 +48,7 @@ Text-to-ICD/
 │       ├── rules.py                          # 本地编码策略扩展点
 │       ├── text.py                           # 文本规范化、目标分段、相邻片段组合与证据校验
 │       ├── lab_result.py                     # 检验/检查结果保守等价与冲突校验
-│       ├── model_client.py                   # 公共 HTTP 模型客户端基类 + batched/ordered_batch_items 工具
+│       ├── model_client.py                   # 公共 HTTP 模型客户端基类 + 批处理/校验工具
 │       ├── embedding.py                      # 向量化服务封装（远程 HTTP / 本地 SentenceTransformer）
 │       ├── reranker.py                       # 重排序服务封装（远程 HTTP / 本地 CrossEncoder）
 │       ├── llm.py                            # LLM 批量结构化选码服务封装
@@ -67,6 +67,7 @@ Text-to-ICD/
 │   ├── validate_database.py                  # CLI 校验数据库与索引完整性
 │   ├── acceptance.py                         # 端到端验收脚本
 │   └── benchmark_timings.py                  # 接口耗时基准测试
+├── tests/                                    # pytest 自动化回归测试套件（208 项通过）
 └── docs/
     ├── Text-To-ICD.md                        # 前端联调接口说明文档
     └── images/
@@ -102,34 +103,37 @@ Text-to-ICD/
 - 当仅存在附加码（主编码为空）或医保映射存在冲突/缺失时，结果自动降级为 `need_review` 交由人工审核。
 - 「检索设置」中可按需开关 **启用 Reranker**、**启用 LLM** 及 **显示阶段耗时**。
 
-## 术语抽取思路
+## 术语抽取与规则编排思路
 
-项目保留了独立的 LLM 医疗术语抽取模块 `app/services/llm_medical_extractor.py`（对外接口 `POST /icdcoding/extract`），与当前主推荐链路的**确定性规则分段**相互解耦，可按业务需要切换或组合使用：
+在医学文本到 ICD 编码的链路中，核心难点在于**既要避免长文本遗漏修饰限定，又要防止模型臆造临床事实**。项目将术语抽取与流程编排解耦设计为三层：
 
-1. **当前主推荐链路（`POST /icdcoding/recommend`）**：
-   - 使用 `app/services/text.py` 的本地确定性规则进行目标分段与相邻片段组合（零 LLM 预处理延迟）。
-   - 对精确命中且无歧义的标准名称/临床编码直接直通返回（如上图「沙门菌关节炎」`2.723 ms` 返回），其余片段进入混合召回与 LLM 选码。
-2. **LLM 术语抽取链路（`POST /icdcoding/extract`，保留备用）**：
-   - 直接将原始病历文本交给 LLM，抽取原文中的疾病/手术术语及其对应原文连续证据片段（`terms`）。
-   - 对无法在原文中验证连续出处的输出放入 `unverified`，不做无依据猜测或改写，便于在长病历或自由口语场景下先抽术语再编码。
-3. **检验/检查结果保守等价校验（`app/services/lab_result.py`）**：
-   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），避免将分级结果 `(++)` 或「未见……阳性」误判为阳性断言。
-   - 原文与候选名称在相同检验项目上存在显式冲突时直接过滤（例如「未做细菌学检查」与「痰培养阳性」互斥）。
+1. **确定性规则分段与流程编排（主链路 `POST /icdcoding/recommend`）**：
+   - **文本规范化与边界切分**：在 `app/services/text.py` 中对标点、全半角、编号和叙述词进行清洗，按临床语义边界切分为独立目标，避免把多个诊断/手术混作一次检索。
+   - **相邻片段组合与上下文保留**：针对诊断与手术交替、限定词跨逗号分布等场景，构建相邻组合检索窗口与 `context_queries`，同时保留完整原文范围用于后续证据核对。
+   - **精确匹配直通分流**：对全文或单片段唯一命中的标准名称/临床编码直接返回临床码与医保映射，跳过 LLM 调用（如「沙门菌关节炎」`2.723 ms` 返回），降低时延并保证确定性结果稳定。
+   - **诊断去重与单条失败隔离**：同一疾病记录在多片段被命中时按稳定记录 ID 自动合并并并列展示全部关联原文；单条证据校验失败仅丢弃该条，不影响同请求其他结果。
+2. **检验/检查结果保守等价与冲突过滤（`app/services/lab_result.py`）**：
+   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），防止把分级结果 `(++)` 或「未见……阳性」误判为肯定断言。
+   - 在候选过滤阶段自动剔除显式冲突项（例如原文「未做细菌学检查」与候选「痰培养阳性」互斥），减少 LLM 误选风险。
+3. **LLM 医疗术语抽取模块（`POST /icdcoding/extract`，独立保留备用）**：
+   - 通过 `app/services/llm_medical_extractor.py` 直接从自由文本中抽取疾病/手术术语及其连续原文证据（`terms`），无法在原文中核实连续出处的输出统一归入 `unverified`。
+   - 与主推荐链路解耦，后续在超长病历、口语化描述等复杂场景下可灵活切换为「先抽术语、再进编码」的两段式编排。
 
 ## 核心编码与检索流程
 
 ```mermaid
 flowchart TD
-    A[输入临床文本] --> B[文本规范化与规则分段]
+    A[临床文本输入] --> B[文本规范化与规则分段]
     B --> C{全文唯一精确命中?}
-    C -- 是 --> D[直通返回编码与医保映射]
-    C -- 否 --> E[全文召回 + 逐片段精确/BM25/向量检索]
-    E --> F[RRF 融合 + Rerank 重排 + 检验结果冲突过滤]
-    F --> G[片段轮询配额 + 全文补选池构建（上限 40 条）]
-    G --> H[LLM 批量选码与短 ID 映射]
-    H --> I[跨片段连续原文证据校验 / 单条失败隔离]
-    I --> J[医保精确映射与审核规则判定]
-    J --> K[同一疾病按记录 ID 合并去重并返回]
+    C -- 是 --> D[精确直通返回编码与医保映射]
+    C -- 否 --> E[全文召回与逐片段混合检索]
+    E --> F[RRF 多路融合与 Rerank 重排]
+    F --> G[检验结果冲突过滤与相似度阈值筛选]
+    G --> H[候选池配额分配与全文补选池构建]
+    H --> I[LLM 批量选码]
+    I --> J[跨片段原文证据连续性校验]
+    J --> K[医保精确映射与人工审核规则判定]
+    K --> L[按疾病记录 ID 合并去重并输出]
 ```
 
 ## 本地启动与接口概览
@@ -161,28 +165,57 @@ bash docker_start.sh up
 
 端口可通过 `.env` 中的 `API_PORT`（默认 `8006`）和 `UI_PORT`（默认 `17860`）覆盖。
 
-### 方式二：本地虚拟环境启动（Linux）
+### 方式二：Linux 虚拟环境启动
+
+在项目根目录下执行：
 
 ```bash
-cd /home/zhangyuan/mywork/Text-to-ICD/icd10-icd9cm3-rag
-set -a; [ -f .env ] && source .env; set +a
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+cp config/config.example.yaml config/config.yaml
 
-# 启动 API（开放内网访问）
-API_HOST=0.0.0.0 nohup .venv-linux/bin/python -m tools.run_api > logs/api.log 2>&1 &
+# 终端一：启动 API（如需局域网访问请加 API_HOST=0.0.0.0）
+bash start_api.sh
 
-# 启动 Gradio 页面（开放内网访问）
-GRADIO_SERVER_NAME=0.0.0.0 nohup .venv-linux/bin/python -m frontend.gradio_app > logs/ui.log 2>&1 &
+# 终端二：导入编码库、构建索引并启动 Gradio 页面
+set -a && source .env && set +a
+.venv/bin/python -m tools.import_excel 'data/<编码库文件名>.xlsx' --version 湖北2.0
+.venv/bin/python -m tools.build_database --version 湖北2.0
+.venv/bin/python -m tools.validate_database
+bash start_ui.sh
+```
+
+### 方式三：Windows 虚拟环境启动
+
+在项目根目录的 PowerShell 中执行：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+Copy-Item config\config.example.yaml config\config.yaml
+
+# 终端一：启动 API
+.\start_api.ps1
+
+# 终端二：导入编码库、构建索引并启动 Gradio 页面
+$env:ADMIN_API_KEY = '与 .env 中的值一致'
+.\.venv\Scripts\python.exe -m tools.import_excel 'data/<编码库文件名>.xlsx' --version 湖北2.0
+.\.venv\Scripts\python.exe -m tools.build_database --version 湖北2.0
+.\.venv\Scripts\python.exe -m tools.validate_database
+.\start_ui.ps1
 ```
 
 ### 模型服务配置
 
-在 `config/config.yaml` 中配置三类外部模型服务：
+将 `config/config.example.yaml` 复制为 `config/config.yaml`，填入实际部署的模型服务地址与密钥（密钥建议通过 `${LLM_API_KEY}` 等环境变量注入，切勿提交至 Git）：
 
-| 能力 | 默认地址 | 默认模型 |
+| 能力 | 地址示例 | 模型示例 |
 | --- | --- | --- |
-| Embedding | `http://172.16.40.32:8001/v1` | `BW-Med-bge-m3` |
-| Reranker | `http://172.16.40.32:8102/v1/rerank` | `BW-Med-bge-reranker-v2-m3` |
-| LLM | `https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen3.8-27b` |
+| Embedding | `http://<embedding-host>:8001/v1` | `BW-Med-bge-m3` |
+| Reranker | `http://<reranker-host>:8102/v1/rerank` | `BW-Med-bge-reranker-v2-m3` |
+| LLM | `https://<llm-host>/compatible-mode/v1` | `qwen3.8-27b` |
 
 当 Embedding 或 Reranker 暂不可用时，系统会自动降级使用 BM25 召回并在响应中返回 `status: "degraded"` 与对应 `warnings`。
 

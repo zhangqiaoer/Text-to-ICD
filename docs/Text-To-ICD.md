@@ -3,7 +3,7 @@
 **请求格式** `Content-Type: application/json`  
 **服务地址**   
 ```
-http://172.16.40.32:8006/icdcoding/recommend
+http://<host>:8006/icdcoding/recommend
 ```
 ### 请求参数
 
@@ -58,7 +58,7 @@ http://172.16.40.32:8006/icdcoding/recommend
 示例
 
 ```
-curl -X POST 'http://172.16.40.32:8006/icdcoding/recommend'   
+curl -X POST 'http://<host>:8006/icdcoding/recommend'   
 -H 'Content-Type: application/json'   
 -d '{"text":"鼻中隔偏曲；胃疼；胆囊切除术","return_candidates":true}'
 

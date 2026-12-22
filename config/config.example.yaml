@@ -7,7 +7,7 @@ embedding:
   provider: openai_compatible
   model: BW-Med-bge-m3
   revision: ''
-  base_url: http://172.16.40.32:8001/v1
+  base_url: http://<embedding-host>:8001/v1
   api_key: ''
   dimension: 1024
   batch_size: 32
@@ -16,7 +16,7 @@ embedding:
 reranker:
   provider: http
   model: BW-Med-bge-reranker-v2-m3
-  base_url: http://172.16.40.32:8102/v1/rerank
+  base_url: http://<reranker-host>:8102/v1/rerank
   api_key: ''
   batch_size: 16
   timeout: 60
@@ -24,7 +24,7 @@ reranker:
 llm:
   provider: openai_compatible
   model: qwen3.8-27b
-  base_url: https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+  base_url: https://<llm-host>/compatible-mode/v1
   api_key: ${LLM_API_KEY}
   temperature: 0.0
   max_tokens: 2048
