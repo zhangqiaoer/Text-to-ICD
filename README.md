@@ -1,17 +1,17 @@
 # Text-to-ICD 疾病与手术智能编码系统
 
-基于湖北 2.0 编码库（**35,725 条疾病 + 13,664 条手术及操作，共 49,389 条**）构建的临床文本 → ICD 编码推荐与医保精确映射服务。
+这是一个面向临床文本的疾病与手术智能编码及医保精确映射系统，基于湖北 2.0 编码库（**35,725 条疾病 + 13,664 条手术及操作，共 49,389 条**），集成**规则精确直通**、**BM25 + Milvus 向量混合检索 + RRF 融合 + Rerank 重排**以及**OpenAI 兼容 LLM 批量选码**。
 
-技术栈：Python 3.12、FastAPI、SQLite、Milvus Lite/Server、中文 BM25、RRF、BGE-M3、BGE Reranker、OpenAI 兼容 LLM、Gradio。模型默认通过外部 HTTP 服务调用，应用镜像只含运行环境，不打包业务代码与权重。
+技术栈：Python 3.12、FastAPI、SQLite、Milvus Lite/Server、中文 BM25、RRF、BGE-M3、BGE Reranker、OpenAI 兼容 LLM、Gradio。模型默认通过外部 HTTP 服务调用，Docker 镜像只包含运行环境，不打包业务代码与权重。
 
-本地入口：启动服务后打开 [Gradio 页面](http://127.0.0.1:17860) · [Swagger 接口文档](http://127.0.0.1:8006/docs) · [健康检查](http://127.0.0.1:8006/api/v1/health)。
-
----
+本地入口：启动服务后打开 [Gradio 页面](http://127.0.0.1:17860/) · [Swagger 接口文档](http://127.0.0.1:8006/docs) · [健康检查](http://127.0.0.1:8006/api/v1/health)。
 
 ## 项目目录结构
 
 ```text
 Text-to-ICD/
+├── .gitignore                                # 忽略缓存、本地虚拟环境、数据库与日志
+├── README.md                                 # 项目说明、界面预览、术语抽取思路、流程与启动方式
 ├── Dockerfile                                # 纯运行环境镜像（不打包业务代码）
 ├── docker-compose.yml                        # API + Gradio 双服务编排（代码/配置只读挂载，数据/日志持久化）
 ├── docker_start.sh                           # 便携启动/迁移脚本（build/save/load/up/restart/down/status/logs）
@@ -68,42 +68,53 @@ Text-to-ICD/
 │   ├── acceptance.py                         # 端到端验收脚本
 │   └── benchmark_timings.py                  # 接口耗时基准测试
 └── docs/
-    └── Text-To-ICD.md                        # 前端联调接口说明文档
+    ├── Text-To-ICD.md                        # 前端联调接口说明文档
+    └── images/
+        ├── exact-match-ui.png                # 精确匹配直通结果界面预览（沙门菌关节炎）
+        └── llm-rag-ui.png                    # 混合检索 + LLM 选码与候选明细界面预览（胃疼）
 ```
 
----
+## 界面预览
 
-## 前端展示页面（Gradio）
+### 精确匹配直通（标准名称 / 临床编码唯一命中）
 
-启动 `ui` 服务后访问 `http://<服务器IP>:17860`（Medicaltrain 映射端口为 `8103`）：
+输入标准诊断名 `沙门菌关节炎`，系统无需调用 LLM，直接命中临床编码 `A02.202+M01.3*` 及对应医保映射（后端耗时 `2.723 ms`）：
 
-- **单框输入**：粘贴一段包含一个或多个诊断/手术的临床文本（支持疾病与手术混合描述）。
-- **结果表展示**：
-  - **原始文本**：同一诊断被多个片段命中时按记录 ID 自动去重，在同一行内并列展示所有关联原文片段与选码依据。
-  - **类型**：`disease`（疾病） / `procedure`（手术及操作）。
-  - **临床编码**：有主码且存在不同附加码时展示为 `clinical_code+additional_code`；仅有附加码时标注为附加码并进入人工审核。
-  - **医保对应码与状态**：展示精确映射结果（`mapped` / `missing` / `conflict`）及可选映射项。
-  - **推荐状态与理由**：`recommended`（直接推荐）、`need_review`（需人工复核）、`no_match` / `no_target`，附 LLM 选码依据及缺失信息提示。
-- **调试与耗时信息**：支持查看各阶段耗时（文本处理、混合召回、重排、LLM 选码、医保映射）。
+![精确匹配直通界面预览（沙门菌关节炎）](docs/images/exact-match-ui.png)
 
----
+### 混合检索 + LLM 选码与候选编码明细
 
-## 术语抽取思路（保留备用模块）
+输入口语化描述 `胃疼`，系统通过向量召回、BM25、RRF 融合与 LLM 选码推荐标准诊断 `R10.102 胃痛`（已映射），并在下方保留候选临床编码、向量相似度及 RRF 排名供人工复核：
 
-项目内保留了独立的 LLM 医疗术语抽取模块 `app/services/llm_medical_extractor.py`（对外接口 `POST /icdcoding/extract`），与当前主推荐链路的**确定性规则分段**相互解耦，可按业务需要切换或组合使用：
+![混合检索 + LLM 选码界面预览（胃疼）](docs/images/llm-rag-ui.png)
+
+## 功能概览
+
+| 功能模块 | 接口路径 | 规则 / 模型依据 | 页面 / 响应输出 |
+| --- | --- | --- | --- |
+| 智能编码推荐（精简契约） | `POST /icdcoding/recommend` | 精确直通 + 混合召回 + LLM 批量选码 + 医保映射 | 临床编码（支持 `clinical_code+additional_code`）、医保码与映射状态、选码理由与原文依据 |
+| 医疗术语抽取（保留备用） | `POST /icdcoding/extract` | `llm_medical_extractor.py` + 原文连续性校验 | 结构化术语列表 `terms` 及未验证输出 `unverified` |
+| 纯候选检索 | `POST /icdcoding/search` | SQLite 精确 + BM25 + Milvus 向量 + RRF + Rerank | 候选记录、相似度分数与 RRF 排名（不调用 LLM） |
+| 批量编码 | `POST /icdcoding/batch` | 逐条隔离执行，单条失败不影响整批 | 每条对应的推荐/检索结果或错误对象 |
+| 精确查码 | `GET /icdcoding/{kind}/{code}` | SQLite 精确匹配（`disease` / `procedure`） | 原始编码记录及医保映射状态（`mapped` / `missing` / `conflict`） |
+
+- 前端支持单框输入一个或多个疾病/手术描述（自动识别混合类型），同一诊断被多个片段命中时按记录 ID 去重并在同一格并列展示所有关联原文。
+- 当仅存在附加码（主编码为空）或医保映射存在冲突/缺失时，结果自动降级为 `need_review` 交由人工审核。
+- 「检索设置」中可按需开关 **启用 Reranker**、**启用 LLM** 及 **显示阶段耗时**。
+
+## 术语抽取思路
+
+项目保留了独立的 LLM 医疗术语抽取模块 `app/services/llm_medical_extractor.py`（对外接口 `POST /icdcoding/extract`），与当前主推荐链路的**确定性规则分段**相互解耦，可按业务需要切换或组合使用：
 
 1. **当前主推荐链路（`POST /icdcoding/recommend`）**：
-   - 使用 `text.py` 的本地确定性规则进行目标分段与相邻片段组合（零 LLM 预处理延迟）。
-   - 对精确命中且无歧义的标准名称/临床编码直接直通返回，其余片段进入混合召回与 LLM 选码。
-2. **LLM 术语抽取链路（`POST /icdcoding/extract`）**：
+   - 使用 `app/services/text.py` 的本地确定性规则进行目标分段与相邻片段组合（零 LLM 预处理延迟）。
+   - 对精确命中且无歧义的标准名称/临床编码直接直通返回（如上图「沙门菌关节炎」`2.723 ms` 返回），其余片段进入混合召回与 LLM 选码。
+2. **LLM 术语抽取链路（`POST /icdcoding/extract`，保留备用）**：
    - 直接将原始病历文本交给 LLM，抽取原文中的疾病/手术术语及其对应原文连续证据片段（`terms`）。
-   - 对无法在原文中验证连续出处的输出放入 `unverified`，不做无依据猜测或改写。
-   - 保留独立模块与路由，方便后续在长病历、口语化描述或自由文本场景下先抽术语再编码。
-3. **检验/检查结果保守等价校验（`lab_result.py`）**：
-   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），防止将分级结果 `(++)` 或「未见……阳性」误判为阳性断言。
+   - 对无法在原文中验证连续出处的输出放入 `unverified`，不做无依据猜测或改写，便于在长病历或自由口语场景下先抽术语再编码。
+3. **检验/检查结果保守等价校验（`app/services/lab_result.py`）**：
+   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），避免将分级结果 `(++)` 或「未见……阳性」误判为阳性断言。
    - 原文与候选名称在相同检验项目上存在显式冲突时直接过滤（例如「未做细菌学检查」与「痰培养阳性」互斥）。
-
----
 
 ## 核心编码与检索流程
 
@@ -114,41 +125,14 @@ flowchart TD
     C -- 是 --> D[直通返回编码与医保映射]
     C -- 否 --> E[全文召回 + 逐片段精确/BM25/向量检索]
     E --> F[RRF 融合 + Rerank 重排 + 检验结果冲突过滤]
-    F --> G[片段轮询配额 + 全文补选池构建上限 40 条]
+    F --> G[片段轮询配额 + 全文补选池构建（上限 40 条）]
     G --> H[LLM 批量选码与短 ID 映射]
     H --> I[跨片段连续原文证据校验 / 单条失败隔离]
     I --> J[医保精确映射与审核规则判定]
     J --> K[同一疾病按记录 ID 合并去重并返回]
 ```
 
----
-
-## 核心接口概览
-
-| 接口 | 方法 | 说明 |
-| --- | --- | --- |
-| `/icdcoding/recommend` | `POST` | 主推荐接口（精简响应契约），返回临床编码、医保映射、原文依据与审核状态 |
-| `/icdcoding/extract` | `POST` | 医疗术语抽取接口（保留备用），提取术语与原文证据 |
-| `/icdcoding/search` | `POST` | 纯候选检索接口，不调用 LLM 选码 |
-| `/icdcoding/batch` | `POST` | 批量编码接口，单条失败隔离 |
-| `/icdcoding/{kind}/{code}` | `GET` | 精确查码与医保映射查询 |
-| `/api/v1/health` | `GET` | 服务存活检查（仅检查 SQLite） |
-| `/api/v1/models/status` | `GET` | 逐项探测 Embedding / Reranker / LLM 可用性 |
-| `/api/v1/data/*` | `POST`/`GET` | 管理接口：Excel 导入、索引重建、任务查询与统计 |
-
-调用示例：
-
-```bash
-curl -X POST 'http://127.0.0.1:8006/icdcoding/recommend' \
-  -H 'Content-Type: application/json' \
-  -d '{"text": "患者诊断为鼻中隔偏曲、鼻息肉"}'
-```
-
-更多字段说明见 [docs/Text-To-ICD.md](docs/Text-To-ICD.md)。
-
----
-
-## 快速启动
+## 本地启动与接口概览
 
 ### 方式一：便携式 Docker Compose 部署（推荐）
 
@@ -201,3 +185,13 @@ GRADIO_SERVER_NAME=0.0.0.0 nohup .venv-linux/bin/python -m frontend.gradio_app >
 | LLM | `https://llm-jg8oag6vupspbc89.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen3.8-27b` |
 
 当 Embedding 或 Reranker 暂不可用时，系统会自动降级使用 BM25 召回并在响应中返回 `status: "degraded"` 与对应 `warnings`。
+
+### HTTP 接口调用示例
+
+```bash
+curl -X POST 'http://127.0.0.1:8006/icdcoding/recommend' \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "患者诊断为鼻中隔偏曲、鼻息肉"}'
+```
+
+完整请求/响应字段说明见 [docs/Text-To-ICD.md](docs/Text-To-ICD.md)。
