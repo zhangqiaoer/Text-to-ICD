@@ -1,125 +1,182 @@
 # Text-to-ICD 疾病与手术智能编码系统
 
-这是一个面向临床文本的疾病与手术智能编码及医保精确映射系统，基于湖北 2.0 编码库（**35,725 条疾病 + 13,664 条手术及操作，共 49,389 条**），集成**规则精确直通**、**BM25 与向量混合检索**以及**大模型批量选码**。
+这是一个面向临床文本的疾病与手术智能编码及医保精确映射系统，集成**规则精确直通**、**BM25 与向量混合检索**以及**大模型批量选码**能力。
 
-支持在页面或接口中输入一段包含一个或多个诊断/手术的临床文本，自动识别类型并返回标准临床编码、医保对应码、选码理由与原文依据，辅助编码人员快速复核。
+支持在页面或接口中输入一段包含一个或多个诊断、手术及操作的临床文本，自动识别类型并返回标准临床编码、医保对应码、选码理由与连续原文依据，辅助编码人员高效复核。
 
 本地入口：启动服务后打开 [Gradio 页面](http://127.0.0.1:17860/) · [Swagger 接口文档](http://127.0.0.1:8006/docs) · [健康检查](http://127.0.0.1:8006/api/v1/health)。
 
-## 项目目录结构
+## 目录
+
+- [背景与价值](#背景与价值)
+- [数据集说明](#数据集说明)
+- [整体技术架构](#整体技术架构)
+- [数据预处理逻辑](#数据预处理逻辑)
+- [向量库入库逻辑](#向量库入库逻辑)
+- [RAG 检索与编码匹配流程](#rag-检索与编码匹配流程)
+- [核心模块说明](#核心模块说明)
+- [快速启动](#快速启动)
+- [效果说明](#效果说明)
+- [引用与声明](#引用与声明)
+
+## 背景与价值
+
+在医院病案首页编码与 DRG/DIP 医保结算场景中，传统人工编码普遍面临以下挑战：
+
+- **词典规模大、表述差异显著**：临床口语化描述、简称与 ICD 标准诊断/手术名称之间存在明显语义鸿沟。
+- **修饰限定词敏感**：部位、侧别、分型、并发症以及检验阴阳性/未做状态会直接改变最终编码，纯语义相似度易导致误选。
+- **临床码与医保码需严格对齐**：不同地区/版本编码库存在一码多义、附加码、组合码及医保映射缺失/冲突等问题，不能依赖模型臆测医保码。
+
+本系统通过**「确定性规则前置 + 混合召回重排 + LLM 受限选码 + 原文证据核验 + 数据库精确映射」**的工程方案，在保障编码覆盖率与语义匹配能力的同时，将高风险或证据不足的结果显式降级为人工待审核（`need_review`），兼顾效率与合规可审计性。
+
+## 数据集说明
+
+对齐多版本医疗规则项目的托管规范，本项目将**公开代码/配置模板**与**受限原始数据**严格分离：
+
+- **可公开托管内容**：处理脚本、导入与索引构建工具、服务代码、单元测试（`tests/`）、配置模板及脱敏说明文档。
+- **禁止公开托管内容**：受版权约束的原始编码工作簿、真实患者病历文本、本地 SQLite / Milvus 数据库快照以及包含敏感信息的运行日志。
+
+### 数据来源与版本
+
+| 字段 | 说明 |
+| --- | --- |
+| 数据来源 | `[待补充：官方编码库来源与发布机构说明]` |
+| 默认版本标识 | `湖北2.0`（支持通过 `source_version` 扩展多版本） |
+| 疾病编码规模 | 35,725 条记录（ICD-10 体系） |
+| 手术及操作规模 | 13,664 条记录（ICD-9-CM-3 体系） |
+| 合计规模 | 49,389 条记录 |
+| 授权与隐私要求 | `[待补充：使用许可与数据授权说明]`；严禁将真实患者病历提交至公共仓库 |
+
+### 数据上传与导入规范
+
+编码库 Excel 工作簿需包含 **4 张工作表**（系统自动识别表头，所有编码列严格按 `TEXT` 保存，防止前导零丢失）：
+
+1. **疾病完整库**（必填表头：`诊断编码`、`诊断名称`，可选：`附加码`、`医保对应码`、`医保对应名称`、`备注`）
+2. **手术完整库**（必填表头：`手术编码`、`手术名称`，可选：`附加码`、`医保对应码`、`医保对应名称`、`备注`）
+3. **疾病新增跨版本映射表**（必填表头：`诊断码`、`诊断名` 及目标版本 `2.0疾病编码` / `2.0疾病名称`）
+4. **手术新增跨版本映射表**（必填表头：`操作码`、`操作名` 及目标版本 `3.0编码` / `3.0名称`）
+
+**关键校验约束**：
+- 拒绝公式单元格（`data_type == 'f'`），须先导出为纯文本值。
+- 数值型编码单元格缺少明确文本/补零格式时拒绝导入，避免精度丢失。
+- 默认 `missing_primary_code: use_additional_code`：当主编码为空但附加码有值时，保留原始值并标记 `code_field: additional_code`，推荐时强制进入 `need_review`。
+- 采用原子事务导入：任意行校验失败时整批不提交，避免部分快照污染现有数据。
+
+### 数据目录结构
+
+```text
+data/                                         # 默认被 .gitignore 忽略，仅在本地/服务器保存
+├── source/                                   # 原始编码库 Excel（受版权约束，不提交 Git）
+│   └── <编码库文件名>.xlsx                    # 疾病/手术完整库 + 新增跨版本映射表
+├── metadata.db                               # SQLite 元数据快照（记录、来源、跨版本映射、清单、任务）
+└── milvus_icd.db                             # Milvus Lite 本地向量索引（remote 模式则连接外部 Milvus）
+```
+
+## 整体技术架构
+
+系统采用分层解耦设计，分为 **接口接入层（API）**、**核心编排与检索层（Services）**、**存储仓储层（Repositories）** 与 **基础支撑层（Core）**，各层通过 `app/services/container.py` 的依赖容器统一装配。
 
 ```text
 Text-to-ICD/
-├── .gitignore                                # 忽略缓存、本地虚拟环境、数据库与日志
-├── README.md                                 # 项目说明、界面预览、术语抽取思路、流程与启动方式
-├── Dockerfile                                # 纯运行环境镜像（不打包业务代码）
-├── docker-compose.yml                        # API + Gradio 双服务编排（代码/配置只读挂载，数据/日志持久化）
-├── docker_start.sh                           # 便携启动/迁移脚本（build/save/load/up/restart/down/status/logs）
+├── .gitignore                                # 忽略虚拟环境、本地数据、日志与密钥
+├── README.md                                 # 项目主页文档
+├── Dockerfile                                # 纯运行环境镜像（不打包业务代码与模型权重）
+├── docker-compose.yml                        # API + Gradio 双服务编排（代码/配置只读挂载）
+├── docker_start.sh                           # 便携式镜像构建/导出/导入/启停脚本
 ├── requirements.txt                          # 运行时 Python 依赖清单
 ├── config/
 │   ├── config.example.yaml                   # 模型、检索、Milvus 与服务配置模板
 │   └── pku-logo.png                          # 页面徽标图片
 ├── app/
-│   ├── main.py                               # FastAPI 应用工厂：中间件、异常捕获、生命周期与路由注册
+│   ├── main.py                               # FastAPI 应用工厂：中间件、统一异常处理、生命周期
 │   ├── api/
-│   │   ├── coding.py                         # /icdcoding/* 编码推荐、术语抽取、检索、批量与精确查码路由
-│   │   ├── recommend_response.py             # 将内部编码结果投影为前端精简响应契约
-│   │   ├── data.py                           # /api/v1/data/* Excel 导入、索引重建、任务与统计路由
-│   │   └── health.py                         # /api/v1/health 存活检查与外部模型可用性探测
+│   │   ├── coding.py                         # /icdcoding/* 推荐、抽取、检索、批量与精确查码
+│   │   ├── recommend_response.py             # 前端精简响应投影
+│   │   ├── data.py                           # /api/v1/data/* 导入、重建、任务与统计
+│   │   └── health.py                         # /api/v1/health 存活检查与模型探测
 │   ├── core/
-│   │   ├── config.py                         # YAML 与环境变量配置加载
+│   │   ├── config.py                         # YAML 与环境变量加载
 │   │   ├── errors.py                         # 统一 ServiceError 业务异常
 │   │   ├── locking.py                        # 写者优先读写锁（读并发、导入独占）
-│   │   ├── logging.py                        # JSONL 结构化日志、request_id 与耗时统计
+│   │   ├── logging.py                        # JSONL 结构化日志与耗时追踪
 │   │   └── security.py                       # X-API-Key / X-Admin-Key 分级鉴权
 │   ├── models/
-│   │   └── schemas.py                        # 请求体、选码目标与 LLM 决策契约 Pydantic 模型
+│   │   └── schemas.py                        # 请求体与 LLM 决策契约 Pydantic 模型
 │   ├── prompts/
 │   │   └── coding_prompt.py                  # LLM 选码系统提示词
 │   ├── repositories/
-│   │   ├── metadata.py                       # SQLite 元数据、医保映射、版本转换与任务持久化
-│   │   └── milvus.py                         # Milvus Lite/Server 向量索引管理与召回
+│   │   ├── metadata.py                       # SQLite 元数据仓储
+│   │   └── milvus.py                         # Milvus 向量仓储
 │   └── services/
-│       ├── container.py                      # 应用级依赖容器（Services）
-│       ├── coding.py                         # 核心编码编排器：7 阶段端到端推荐与检索
-│       ├── retrieval.py                      # 混合检索：精确查码 + BM25 + 向量 + RRF + Rerank
-│       ├── fusion.py                         # 多路召回 RRF 融合算法
-│       ├── mapping.py                        # 临床/医保编码映射解析与审核规则判定
+│       ├── container.py                      # 依赖容器（Services）
+│       ├── coding.py                         # 核心编码编排器（7 阶段端到端流程）
+│       ├── retrieval.py                      # 混合检索（精确/BM25/向量/RRF/Rerank）
+│       ├── fusion.py                         # RRF 倒数排名融合算法
+│       ├── mapping.py                        # 临床/医保编码映射与审核判定
 │       ├── rules.py                          # 本地编码策略扩展点
-│       ├── text.py                           # 文本规范化、目标分段、相邻片段组合与证据校验
+│       ├── text.py                           # 文本清洗、分段、组合与证据校验
 │       ├── lab_result.py                     # 检验/检查结果保守等价与冲突校验
-│       ├── model_client.py                   # 公共 HTTP 模型客户端基类 + 批处理/校验工具
-│       ├── embedding.py                      # 向量化服务封装（远程 HTTP / 本地 SentenceTransformer）
-│       ├── reranker.py                       # 重排序服务封装（远程 HTTP / 本地 CrossEncoder）
-│       ├── llm.py                            # LLM 批量结构化选码服务封装
-│       ├── llm_medical_extractor.py          # 基于 LLM 的医疗术语抽取服务（独立接口保留备用）
+│       ├── model_client.py                   # 公共 HTTP 模型客户端基类与批处理工具
+│       ├── embedding.py                      # 向量化服务封装
+│       ├── reranker.py                       # 重排序服务封装
+│       ├── llm.py                            # LLM 批量选码服务封装
+│       ├── llm_medical_extractor.py          # LLM 医疗术语抽取服务（独立接口保留备用）
 │       ├── llm_request_log.py                # 可选 LLM 载荷审计日志（自动脱敏密钥）
-│       ├── importer.py                       # Excel 编码库与跨版本映射表原子导入器
+│       ├── importer.py                       # Excel 编码库原子导入器
 │       └── tasks.py                          # 后台单并发异步任务管理器
 ├── frontend/
-│   ├── gradio_app.py                         # Gradio 交互测试页面
+│   ├── gradio_app.py                         # Gradio 交互演示页面
 │   ├── styles.css                            # 页面样式
-│   └── timings.py                            # 前端阶段耗时展示工具
+│   └── timings.py                            # 阶段耗时展示工具
 ├── tools/
-│   ├── run_api.py                            # Uvicorn 启动入口
+│   ├── run_api.py                            # Uvicorn 服务启动入口
 │   ├── import_excel.py                       # CLI 导入 Excel 编码库
-│   ├── build_database.py                     # CLI 构建全量检索/向量索引
+│   ├── build_database.py                     # CLI 构建全量向量索引
 │   ├── validate_database.py                  # CLI 校验数据库与索引完整性
 │   ├── acceptance.py                         # 端到端验收脚本
-│   └── benchmark_timings.py                  # 接口耗时基准测试
-├── tests/                                    # pytest 自动化回归测试套件（208 项通过）
+│   └── benchmark_timings.py                  # 耗时基准测试脚本
+├── tests/                                    # pytest 自动化回归测试套件（208 项用例）
 └── docs/
-    ├── Text-To-ICD.md                        # 前端联调接口说明文档
+    ├── Text-To-ICD.md                        # 前端联调接口说明
     └── images/
-        ├── exact-match-ui.png                # 精确匹配直通结果界面预览（沙门菌关节炎）
-        └── llm-rag-ui.png                    # 混合检索 + LLM 选码与候选明细界面预览（胃疼）
+        ├── exact-match-ui.png                # 精确匹配直通界面预览
+        └── llm-rag-ui.png                    # 混合检索 + LLM 选码界面预览
 ```
 
-## 界面预览
+## 数据预处理逻辑
 
-### 精确匹配直通（标准名称 / 临床编码唯一命中）
+### 1. 病历文本清洗与规范化（`app/services/text.py`）
+- 统一全半角符号、空白字符与标点形式，保留编码相关的 `+` / `*`、侧别、分型及检验状态词。
+- 识别并剥离外层任务用语（如「还需编码」）用于检索查询，同时保留原始文本供后续连续证据核对。
 
-输入标准诊断名 `沙门菌关节炎`，系统无需调用 LLM，直接命中临床编码 `A02.202+M01.3*` 及对应医保映射（后端耗时 `2.723 ms`）：
+### 2. 日志脱敏与隐私保护（`app/core/logging.py`、`app/services/llm_request_log.py`）
+- 常规访问日志仅记录路由模板、状态码、耗时与 `request_id`，严禁写入 URL 或请求体中的原始病历文本。
+- Pydantic 参数校验异常拦截后不回显原始输入值。
+- 可选的 LLM 载荷审计日志内置正则与键名递归脱敏，自动将 API Key、`Bearer` 令牌、`password`、`secret` 替换为 `[REDACTED]`，写入失败时不向 `stderr` 打印原始内容。
 
-![精确匹配直通界面预览（沙门菌关节炎）](docs/images/exact-match-ui.png)
+### 3. 归一规则与检验结果保守等价（`app/services/lab_result.py`）
+- 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），不将孤立符号或分级结果 `(++)` 误判为二元结果。
+- 显式排除「未见……阳性」「待定」「不详」等模糊或否定前缀/后缀。
+- 生成辅助检索键时保持原库记录不变；若原文「未做细菌学检查」与候选「痰培养阳性」互斥，则直接判定冲突并过滤。
 
-### 混合检索 + LLM 选码与候选编码明细
+### 4. 知识库切分与编码目标分段
+- **编码库侧**：每条疾病或手术记录作为独立检索文档入库，以 `coding_type + source_version + 内容摘要` 生成稳定记录 ID，区分同名或同码的不同变体记录。
+- **输入文本侧**：采用确定性规则按临床语义边界切分为独立目标，并针对限定词跨逗号分布等场景构建相邻片段组合检索窗口与 `context_queries`，保留完整原文范围用于 LLM 证据校验。
 
-输入口语化描述 `胃疼`，系统通过向量召回、BM25、RRF 融合与 LLM 选码推荐标准诊断 `R10.102 胃痛`（已映射），并在下方保留候选临床编码、向量相似度及 RRF 排名供人工复核：
+## 向量库入库逻辑
 
-![混合检索 + LLM 选码界面预览（胃疼）](docs/images/llm-rag-ui.png)
+数据导入与向量入库通过后台单并发写锁保护，避免读请求看到中间状态：
 
-## 功能概览
+1. **Excel 原子导入（`tools/import_excel.py` / `app/services/importer.py`）**：
+   - 解析四张工作表，计算文件 SHA256 与行内容摘要。
+   - 全表无错误时在单个 SQLite 事务中写入 `records`、`origins`（来源追溯）与 `version_maps`（跨版本转换表），随后预热对应版本的内存 BM25 索引。
+   - 支持 `incremental`（按来源文件增量更新）与 `replace`（按版本全量替换）两种模式。
+2. **向量索引构建（`tools/build_database.py` / `app/repositories/milvus.py`）**：
+   - 支持 `local`（Milvus Lite 文件库）与 `remote`（外部 Milvus Server）双模式。
+   - 疾病与手术分别建集合，采用 `COSINE` 相似度度量，按 `batch_size` 调用 Embedding 服务批量编码并执行维度、有限值及非零校验。
+   - 写入 `manifests` 清单表记录向量代次、模型指纹、数据指纹与记录数，便于索引完整性校验（`tools/validate_database.py`）。
 
-| 功能模块 | 接口路径 | 规则 / 模型依据 | 页面 / 响应输出 |
-| --- | --- | --- | --- |
-| 智能编码推荐（精简契约） | `POST /icdcoding/recommend` | 精确直通 + 混合召回 + LLM 批量选码 + 医保映射 | 临床编码（支持 `clinical_code+additional_code`）、医保码与映射状态、选码理由与原文依据 |
-| 医疗术语抽取（保留备用） | `POST /icdcoding/extract` | `llm_medical_extractor.py` + 原文连续性校验 | 结构化术语列表 `terms` 及未验证输出 `unverified` |
-| 纯候选检索 | `POST /icdcoding/search` | SQLite 精确 + BM25 + Milvus 向量 + RRF + Rerank | 候选记录、相似度分数与 RRF 排名（不调用 LLM） |
-| 批量编码 | `POST /icdcoding/batch` | 逐条隔离执行，单条失败不影响整批 | 每条对应的推荐/检索结果或错误对象 |
-| 精确查码 | `GET /icdcoding/{kind}/{code}` | SQLite 精确匹配（`disease` / `procedure`） | 原始编码记录及医保映射状态（`mapped` / `missing` / `conflict`） |
-
-- 前端支持单框输入一个或多个疾病/手术描述（自动识别混合类型），同一诊断被多个片段命中时按记录 ID 去重并在同一格并列展示所有关联原文。
-- 当仅存在附加码（主编码为空）或医保映射存在冲突/缺失时，结果自动降级为 `need_review` 交由人工审核。
-- 「检索设置」中可按需开关 **启用 Reranker**、**启用 LLM** 及 **显示阶段耗时**。
-
-## 术语抽取与规则编排思路
-
-在医学文本到 ICD 编码的链路中，核心难点在于**既要避免长文本遗漏修饰限定，又要防止模型臆造临床事实**。项目将术语抽取与流程编排解耦设计为三层：
-
-1. **确定性规则分段与流程编排（主链路 `POST /icdcoding/recommend`）**：
-   - **文本规范化与边界切分**：在 `app/services/text.py` 中对标点、全半角、编号和叙述词进行清洗，按临床语义边界切分为独立目标，避免把多个诊断/手术混作一次检索。
-   - **相邻片段组合与上下文保留**：针对诊断与手术交替、限定词跨逗号分布等场景，构建相邻组合检索窗口与 `context_queries`，同时保留完整原文范围用于后续证据核对。
-   - **精确匹配直通分流**：对全文或单片段唯一命中的标准名称/临床编码直接返回临床码与医保映射，跳过 LLM 调用（如「沙门菌关节炎」`2.723 ms` 返回），降低时延并保证确定性结果稳定。
-   - **诊断去重与单条失败隔离**：同一疾病记录在多片段被命中时按稳定记录 ID 自动合并并并列展示全部关联原文；单条证据校验失败仅丢弃该条，不影响同请求其他结果。
-2. **检验/检查结果保守等价与冲突过滤（`app/services/lab_result.py`）**：
-   - 仅将 `(+)` / `(-)` 绑定到紧邻的可识别检验名称上（如痰培养、细菌学检查），防止把分级结果 `(++)` 或「未见……阳性」误判为肯定断言。
-   - 在候选过滤阶段自动剔除显式冲突项（例如原文「未做细菌学检查」与候选「痰培养阳性」互斥），减少 LLM 误选风险。
-3. **LLM 医疗术语抽取模块（`POST /icdcoding/extract`，独立保留备用）**：
-   - 通过 `app/services/llm_medical_extractor.py` 直接从自由文本中抽取疾病/手术术语及其连续原文证据（`terms`），无法在原文中核实连续出处的输出统一归入 `unverified`。
-   - 与主推荐链路解耦，后续在超长病历、口语化描述等复杂场景下可灵活切换为「先抽术语、再进编码」的两段式编排。
-
-## 核心编码与检索流程
+## RAG 检索与编码匹配流程
 
 ```mermaid
 flowchart TD
@@ -136,7 +193,34 @@ flowchart TD
     K --> L[按疾病记录 ID 合并去重并输出]
 ```
 
-## 本地启动与接口概览
+### 召回策略
+- **全文 + 逐片段双粒度召回**：既保障多诊断场景下的局部精度，又通过全文补选池（上限 40 条，按疾病/手术轮询去重）找回跨片段长尾限定候选。
+- **混合检索融合**：并行执行 SQLite 精确查码、中文 BM25 关键词检索与 Milvus 向量召回，通过倒数排名融合（RRF，`k=60`）合并排序，并由 Reranker 对候选重排。
+- **优雅降级**：当 Embedding 或 Reranker 不可用时自动降级为 BM25 召回，在响应中返回 `status: "degraded"` 与告警详情。
+
+### 编码映射与结果后处理
+- **精确医保映射（`app/services/mapping.py`）**：严禁使用语义相似度推断医保码；按稳定记录 ID 与临床编码在 SQLite 中精确查询，输出 `mapped` / `missing` / `conflict` / `missing_clinical` / `not_selected`。
+- **主码与附加码规则**：主编码存在且医保映射唯一明确时支持展示为 `clinical_code+additional_code`；若原始主码为空（仅附加码）或组合码规则未自动校验，则强制降级为 `need_review`。
+- **跨片段证据核验与去重**：逐条校验 LLM 引用的 `input_text` 是否为对应原文片段的连续子串（单条失败隔离丢弃，不影响其余条目）；同一疾病记录 ID 自动合并并列展示所有关联原文片段。
+
+## 核心模块说明
+
+| 模块路径 | 核心职责 |
+| --- | --- |
+| `app/services/coding.py` | 7 阶段端到端编码编排器：分段直通、召回配额、LLM 选码、证据核验、映射审核与诊断合并 |
+| `app/services/retrieval.py` | 混合检索服务：协调精确查码、BM25、Milvus 向量召回、RRF 融合与 Rerank 重排 |
+| `app/services/fusion.py` | 多路召回 RRF 倒数排名融合算法（精确编码优先、稳定身份去重） |
+| `app/services/mapping.py` | 临床编码到医保编码的精确映射解析与人工审核原因生成 |
+| `app/services/lab_result.py` | 检验/检查结果保守等价规范化与互斥冲突校验 |
+| `app/services/text.py` | 临床文本清洗、规则目标分段、相邻片段组合、数值变体与证据连续性校验 |
+| `app/services/model_client.py` | 公共 HTTP 模型客户端基类（超时/指数退避重试/审计）及 `batched`、`ordered_batch_items` 工具 |
+| `app/services/llm.py` | OpenAI 兼容 LLM 批量选码封装，支持结构化 JSON Schema 校验与健康探测 |
+| `app/services/llm_medical_extractor.py` | 独立保留的 LLM 医疗术语抽取模块（对外接口 `POST /icdcoding/extract`），与主推荐链路解耦 |
+| `app/services/tasks.py` | 单并发后台异步任务管理器（用于 Excel 导入与索引重建，支持状态持久化与异常中断恢复） |
+| `app/services/importer.py` | 四工作表 Excel 编码库与跨版本映射表原子导入器 |
+| `app/services/container.py` | 应用级依赖容器，统一管理读写锁、仓储、模型客户端与资源释放 |
+
+## 快速启动
 
 技术栈：Python 3.12、FastAPI、SQLite、Milvus Lite/Server、中文 BM25、RRF、BGE-M3、BGE Reranker、OpenAI 兼容 LLM、Gradio。模型默认通过外部 HTTP 服务调用，无需在本地下载大模型权重。
 
@@ -157,7 +241,7 @@ docker compose logs -f
 docker compose down
 ```
 
-如需迁移到新机器，可使用封装脚本导出/导入镜像：
+如需迁移到新机器，可使用封装脚本：
 
 ```bash
 bash docker_start.sh save   # 导出 icd-coding-system-env.tar
@@ -168,8 +252,6 @@ bash docker_start.sh up
 端口可通过 `.env` 中的 `API_PORT`（默认 `8006`）和 `UI_PORT`（默认 `17860`）覆盖。
 
 ### 方式二：Linux 虚拟环境启动
-
-在项目根目录下执行：
 
 ```bash
 python3.12 -m venv .venv
@@ -182,15 +264,13 @@ bash start_api.sh
 
 # 终端二：导入编码库、构建索引并启动 Gradio 页面
 set -a && source .env && set +a
-.venv/bin/python -m tools.import_excel 'data/<编码库文件名>.xlsx' --version 湖北2.0
+.venv/bin/python -m tools.import_excel 'data/source/<编码库文件名>.xlsx' --version 湖北2.0
 .venv/bin/python -m tools.build_database --version 湖北2.0
 .venv/bin/python -m tools.validate_database
 bash start_ui.sh
 ```
 
 ### 方式三：Windows 虚拟环境启动
-
-在项目根目录的 PowerShell 中执行：
 
 ```powershell
 py -3.12 -m venv .venv
@@ -203,7 +283,7 @@ Copy-Item config\config.example.yaml config\config.yaml
 
 # 终端二：导入编码库、构建索引并启动 Gradio 页面
 $env:ADMIN_API_KEY = '与 .env 中的值一致'
-.\.venv\Scripts\python.exe -m tools.import_excel 'data/<编码库文件名>.xlsx' --version 湖北2.0
+.\.venv\Scripts\python.exe -m tools.import_excel 'data/source/<编码库文件名>.xlsx' --version 湖北2.0
 .\.venv\Scripts\python.exe -m tools.build_database --version 湖北2.0
 .\.venv\Scripts\python.exe -m tools.validate_database
 .\start_ui.ps1
@@ -211,15 +291,13 @@ $env:ADMIN_API_KEY = '与 .env 中的值一致'
 
 ### 模型服务配置
 
-将 `config/config.example.yaml` 复制为 `config/config.yaml`，填入实际部署的模型服务地址与密钥（密钥建议通过 `${LLM_API_KEY}` 等环境变量注入，切勿提交至 Git）：
+编辑 `config/config.yaml` 填入实际模型服务地址与密钥（密钥建议通过 `${LLM_API_KEY}` 等环境变量注入，切勿提交至 Git）：
 
 | 能力 | 地址示例 | 模型示例 |
 | --- | --- | --- |
 | Embedding | `http://<embedding-host>:8001/v1` | `BW-Med-bge-m3` |
 | Reranker | `http://<reranker-host>:8102/v1/rerank` | `BW-Med-bge-reranker-v2-m3` |
 | LLM | `https://<llm-host>/compatible-mode/v1` | `qwen3.8-27b` |
-
-当 Embedding 或 Reranker 暂不可用时，系统会自动降级使用 BM25 召回并在响应中返回 `status: "degraded"` 与对应 `warnings`。
 
 ### HTTP 接口调用示例
 
@@ -229,4 +307,30 @@ curl -X POST 'http://127.0.0.1:8006/icdcoding/recommend' \
   -d '{"text": "患者诊断为鼻中隔偏曲、鼻息肉"}'
 ```
 
-完整请求/响应字段说明见 [docs/Text-To-ICD.md](docs/Text-To-ICD.md)。
+完整接口字段说明见 [docs/Text-To-ICD.md](docs/Text-To-ICD.md)。
+
+## 效果说明
+
+### 精确匹配直通界面预览
+
+输入标准诊断名 `沙门菌关节炎`，系统无需调用 LLM，直接命中临床编码 `A02.202+M01.3*` 及对应医保映射（后端耗时 `2.723 ms`）：
+
+![精确匹配直通界面预览（沙门菌关节炎）](docs/images/exact-match-ui.png)
+
+### 混合检索 + LLM 选码界面预览
+
+输入口语化描述 `胃疼`，系统通过向量召回、BM25、RRF 融合与 LLM 选码推荐标准诊断 `R10.102 胃痛`（已映射），并在下方保留候选临床编码、向量相似度及 RRF 排名供人工复核：
+
+![混合检索 + LLM 选码界面预览（胃疼）](docs/images/llm-rag-ui.png)
+
+### 输出状态说明
+
+- **推荐状态（`recommendation.status`）**：`recommended`（唯一确定且无降级告警）、`need_review`（需人工审核，含附加码/冲突/模型降级等场景）、`no_match`（有目标但候选不匹配）、`no_target`（无相符编码目标）。
+- **医保映射状态（`insurance.mapping_status`）**：`mapped`（唯一已映射）、`missing`（未映射）、`conflict`（映射冲突）、`missing_clinical`（临床记录缺失）、`not_selected`（未选择临床编码）。
+- **自动化回归**：`tests/` 目录包含 208 项 `pytest` 单元测试用例，覆盖精确直通、混合召回、证据校验、映射冲突及接口契约。
+
+## 引用与声明
+
+- **数据来源引用**：`[待补充：相关国家/地方 ICD 编码标准与映射表官方引用信息]`
+- **隐私与版权声明**：本仓库仅包含系统源代码、配置模板、自动化测试及脱敏说明文档，**不包含任何受版权约束的原始编码库文件或真实患者病历数据**。
+- **医疗免责声明**：本系统输出仅供医疗编码辅助参考与人工审核使用，不构成最终临床诊断或医保结算依据。
